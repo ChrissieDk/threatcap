@@ -32,6 +32,13 @@ public class OsvOptions
     public int HistoryRefreshHours { get; set; } = 6;
 
     /// <summary>
+    /// Regular syncs read OSV's small <c>modified_id.csv</c> (newest first) and fetch only the records that changed
+    /// since the last run, instead of downloading each ecosystem's whole archive. When more than this many records
+    /// changed, or anything goes wrong, the archive is used instead.
+    /// </summary>
+    public int IncrementalMaxRecords { get; set; } = 4000;
+
+    /// <summary>
     /// Directory for the downloaded archives (they are several hundred MB). Point it at a disk volume: the
     /// container's /tmp is RAM-backed. Defaults to the system temp directory.
     /// </summary>
@@ -69,6 +76,7 @@ public class OsvDataSource(
     private const string BucketListUrl = "/storage/v1/b/osv-vulnerabilities/o";
     private const int ProgressInterval = 500;
     private const int MaxParallelEcosystems = 3;
+    private static readonly char[] UnsafeIdChars = ['/', '\\', '?', '#', ' ', '%'];
 
     /// <summary>
     /// Escape each path segment. Encoding the whole object name would turn
@@ -174,6 +182,13 @@ public class OsvDataSource(
         await using var branchScope = scopeFactory.CreateAsyncScope();
         var upserter = branchScope.ServiceProvider.GetRequiredService<VulnerabilityUpserter>();
 
+        if (!historyPass)
+        {
+            // The cheap path: a few KB of index plus the handful of records that changed.
+            var incremental = await TrySyncIncrementalAsync(ecosystem, watermark, cutoff, upserter, ct);
+            if (incremental is { } done) return done;
+        }
+
         logger.LogInformation(
             "OSV sync: downloading {Ecosystem}/all.zip modified after {Watermark}.", ecosystem, watermark);
 
@@ -201,6 +216,112 @@ public class OsvDataSource(
         var listed = await SyncEcosystemByListingAsync(
             ecosystem, historyPass ? cutoff : watermark, cutoff, upserter, ct);
         return listed with { Degraded = historyPass };
+    }
+
+    /// <summary>
+    /// Incremental sync from <c>{ecosystem}/modified_id.csv</c>, one "timestamp,id" line per record, newest first.
+    /// Reading stops at the first line at or before the watermark, so an hour with no changes costs a few KB.
+    /// Returns null when the index is unavailable, too many records changed, or any fetch failed, so the caller
+    /// falls back to the full archive and no change is ever skipped.
+    /// </summary>
+    private async Task<EcosystemResult?> TrySyncIncrementalAsync(
+        string ecosystem, DateTimeOffset watermark, DateTimeOffset cutoff, VulnerabilityUpserter upserter, CancellationToken ct)
+    {
+        try
+        {
+            var changed = await ReadModifiedIndexAsync(ecosystem, watermark, ct);
+            if (changed is null) return null;
+
+            int processed = 0, skipped = 0;
+            var maxSeen = watermark;
+            foreach (var chunk in changed.Chunk(16))
+            {
+                var records = await Task.WhenAll(chunk.Select(item => FetchRecordAsync(ecosystem, item.Id, ct)));
+                for (var i = 0; i < chunk.Length; i++)
+                {
+                    var record = records[i];
+                    if (record is not null && ShouldImport(record, cutoff, tracked: null))
+                    {
+                        try
+                        {
+                            await upserter.UpsertOsvRecordAsync(record, ct);
+                            processed++;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            logger.LogWarning(ex, "Failed to ingest OSV record {Id}; continuing.", chunk[i].Id);
+                        }
+                    }
+                    else
+                    {
+                        skipped++;
+                    }
+
+                    if (chunk[i].Modified > maxSeen) maxSeen = chunk[i].Modified;
+                }
+            }
+
+            logger.LogInformation(
+                "OSV sync: {Ecosystem} incremental, {Changed} changed since {Watermark}, {Processed} imported.",
+                ecosystem, changed.Count, watermark, processed);
+            return new EcosystemResult(processed, skipped, maxSeen);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogInformation(ex, "OSV sync: incremental read of {Ecosystem} failed; using the full archive.", ecosystem);
+            return null;
+        }
+    }
+
+    private async Task<List<(string Id, DateTimeOffset Modified)>?> ReadModifiedIndexAsync(
+        string ecosystem, DateTimeOffset watermark, CancellationToken ct)
+    {
+        using var response = await httpClient.GetAsync(
+            BucketObjectUrl + Uri.EscapeDataString(ecosystem) + "/modified_id.csv", HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!response.IsSuccessStatusCode) return null;
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        using var reader = new StreamReader(stream);
+        var changed = new List<(string, DateTimeOffset)>();
+        while (await reader.ReadLineAsync(ct) is { } line)
+        {
+            var comma = line.IndexOf(',');
+            if (comma <= 0) continue;
+            if (ParseIndexTimestamp(line[..comma]) is not { } modified) return null;   // not the format we know
+            if (modified <= watermark) break;                                           // newest first: the rest is old
+
+            var id = line[(comma + 1)..].Trim();
+            // The id becomes part of a URL path, so anything that is not a plain file name is refused.
+            if (id.Length is 0 or > 200 || id.IndexOfAny(UnsafeIdChars) >= 0 || id.Contains("..")) continue;
+
+            changed.Add((id, modified));
+            if (changed.Count > options.Value.IncrementalMaxRecords) return null;
+        }
+
+        return changed;
+    }
+
+    /// <summary>OSV timestamps carry nanoseconds; .NET parses up to 7 fractional digits, so the rest is dropped.</summary>
+    public static DateTimeOffset? ParseIndexTimestamp(string value)
+    {
+        var dot = value.IndexOf('.');
+        if (dot >= 0)
+        {
+            var end = dot + 1;
+            while (end < value.Length && char.IsDigit(value[end])) end++;
+            if (end - dot - 1 > 7) value = value[..(dot + 8)] + value[end..];
+        }
+
+        return OsvRecord.ParseRfc3339(value);
+    }
+
+    /// <summary>The record, or null when OSV no longer has it. Any other failure throws and triggers the fallback.</summary>
+    private async Task<OsvRecord?> FetchRecordAsync(string ecosystem, string id, CancellationToken ct)
+    {
+        using var response = await httpClient.GetAsync(ObjectUrl($"{ecosystem}/{id}.json"), ct);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<OsvRecord>(ct);
     }
 
     /// <summary>Stream the archive to a work file; ZipArchive requires a seekable stream.</summary>

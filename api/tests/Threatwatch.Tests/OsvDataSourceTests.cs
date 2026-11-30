@@ -145,6 +145,103 @@ public class OsvDataSourceTests : IDisposable
         Assert.Equal(Watermark, result.NewWatermark);
     }
 
+    private OsvDataSource SourceWith(OsvOptions options) => new(
+        new HttpClient(_handler) { BaseAddress = new Uri("https://storage.googleapis.com/") },
+        Options.Create(options),
+        _services.GetRequiredService<IServiceScopeFactory>(),
+        NullLogger<OsvDataSource>.Instance);
+
+    private const string NpmIndex = "/osv-vulnerabilities/npm/modified_id.csv";
+    private const string NpmZip = "/osv-vulnerabilities/npm/all.zip";
+
+    [Fact]
+    public async Task IncrementalSyncFetchesOnlyTheChangedRecords_AndNeverDownloadsTheArchive()
+    {
+        _handler.RespondWithBytes(NpmIndex, Encoding.UTF8.GetBytes(
+            "2026-10-20T12:00:00.123456789Z,GHSA-new-xxxx-yyyy\n" +
+            "2026-10-10T00:00:00Z,GHSA-mid-xxxx-yyyy\n" +
+            "2026-09-15T12:00:00Z,GHSA-old-xxxx-yyyy\n"));            // at or before the 2026-10-01 watermark: not read
+        _handler.RespondWithJson("/osv-vulnerabilities/npm/GHSA-new-xxxx-yyyy.json", RecordJson("GHSA-new-xxxx-yyyy", NewerModified));
+        _handler.RespondWithJson("/osv-vulnerabilities/npm/GHSA-mid-xxxx-yyyy.json", RecordJson("GHSA-mid-xxxx-yyyy", "2026-10-10T00:00:00Z"));
+
+        using var scope = _services.CreateScope();
+        var result = await _source.SyncAsync(scope, CancellationToken.None);
+
+        Assert.Equal(2, result.RecordsProcessed);
+        Assert.Equal(["GHSA-mid-xxxx-yyyy", "GHSA-new-xxxx-yyyy"], _db.Vulnerabilities.Select(v => v.CanonicalId).OrderBy(i => i).ToList());
+        Assert.DoesNotContain(_handler.Requests, r => r.EndsWith("all.zip"));
+        Assert.DoesNotContain(_handler.Requests, r => r.Contains("GHSA-old"));
+        Assert.True(result.NewWatermark!.ToDateTimeOffset() > Watermark.ToDateTimeOffset());
+    }
+
+    [Fact]
+    public async Task IncrementalSyncWithNothingNewReadsOnlyTheIndex()
+    {
+        _handler.RespondWithBytes(NpmIndex, Encoding.UTF8.GetBytes("2026-09-15T12:00:00Z,GHSA-old-xxxx-yyyy\n"));
+
+        using var scope = _services.CreateScope();
+        var result = await _source.SyncAsync(scope, CancellationToken.None);
+
+        Assert.Equal(0, result.RecordsProcessed);
+        Assert.Equal([NpmIndex], _handler.Requests);
+        Assert.Equal(Watermark.ToDateTimeOffset().ToString("O"), result.NewWatermark);
+    }
+
+    [Fact]
+    public async Task IncrementalSyncFallsBackToTheArchiveWhenARecordCannotBeFetched()
+    {
+        _handler.RespondWithBytes(NpmIndex, Encoding.UTF8.GetBytes($"{NewerModified},GHSA-new-xxxx-yyyy\n"));
+        _handler.RespondWithStatus("/osv-vulnerabilities/npm/GHSA-new-xxxx-yyyy.json", HttpStatusCode.InternalServerError);
+        _handler.RespondWithBytes(NpmZip, BuildZip(("GHSA-new.json", RecordJson("GHSA-new-xxxx-yyyy", NewerModified))));
+
+        using var scope = _services.CreateScope();
+        var result = await _source.SyncAsync(scope, CancellationToken.None);
+
+        Assert.Equal(1, result.RecordsProcessed);                       // nothing was lost: the archive had it
+        Assert.Contains(_handler.Requests, r => r.EndsWith("all.zip"));
+    }
+
+    [Fact]
+    public async Task IncrementalSyncFallsBackToTheArchiveWhenTooManyRecordsChanged()
+    {
+        _handler.RespondWithBytes(NpmIndex, Encoding.UTF8.GetBytes(
+            $"{NewerModified},GHSA-aaaa-xxxx-yyyy\n{NewerModified},GHSA-bbbb-xxxx-yyyy\n"));
+        _handler.RespondWithBytes(NpmZip, BuildZip(
+            ("a.json", RecordJson("GHSA-aaaa-xxxx-yyyy", NewerModified)),
+            ("b.json", RecordJson("GHSA-bbbb-xxxx-yyyy", NewerModified))));
+
+        using var scope = _services.CreateScope();
+        var result = await SourceWith(new OsvOptions { Ecosystems = ["npm"], FullHistory = false, IncrementalMaxRecords = 1 })
+            .SyncAsync(scope, CancellationToken.None);
+
+        Assert.Equal(2, result.RecordsProcessed);
+        Assert.DoesNotContain(_handler.Requests, r => r.EndsWith(".json") && r.Contains("GHSA-aaaa"));
+    }
+
+    [Fact]
+    public async Task IncrementalSyncRefusesIdsThatAreNotPlainFileNames()
+    {
+        _handler.RespondWithBytes(NpmIndex, Encoding.UTF8.GetBytes(
+            $"{NewerModified},../../secret\n{NewerModified},a/b\n{NewerModified},GHSA-good-xxxx-yyyy\n"));
+        _handler.RespondWithJson("/osv-vulnerabilities/npm/GHSA-good-xxxx-yyyy.json", RecordJson("GHSA-good-xxxx-yyyy", NewerModified));
+
+        using var scope = _services.CreateScope();
+        var result = await _source.SyncAsync(scope, CancellationToken.None);
+
+        Assert.Equal(1, result.RecordsProcessed);
+        Assert.Equal(2, _handler.Requests.Count);                       // the index and the one good record
+    }
+
+    [Fact]
+    public void IndexTimestampsWithNanosecondsParse()
+    {
+        Assert.Equal(
+            new DateTimeOffset(2026, 11, 30, 17, 30, 38, TimeSpan.Zero).AddTicks(5_145_804),
+            OsvDataSource.ParseIndexTimestamp("2026-11-30T17:30:38.514580469Z"));
+        Assert.Equal(new DateTimeOffset(2026, 10, 20, 12, 0, 0, TimeSpan.Zero), OsvDataSource.ParseIndexTimestamp("2026-10-20T12:00:00Z"));
+        Assert.Null(OsvDataSource.ParseIndexTimestamp("not a date"));
+    }
+
     [Fact]
     public async Task ZipRecordsOutsideRetentionAreSkipped()
     {
@@ -205,6 +302,8 @@ public class OsvDataSourceTests : IDisposable
     {
         private readonly Dictionary<string, Func<HttpResponseMessage>> _routes = new(StringComparer.Ordinal);
 
+        public List<string> Requests { get; } = [];
+
         public void RespondWithBytes(string path, byte[] bytes) =>
             _routes[path] = () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
 
@@ -217,6 +316,7 @@ public class OsvDataSourceTests : IDisposable
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var path = request.RequestUri!.AbsolutePath;
+            Requests.Add(path);
             if (_routes.TryGetValue(path, out var responder))
             {
                 return Task.FromResult(responder());
