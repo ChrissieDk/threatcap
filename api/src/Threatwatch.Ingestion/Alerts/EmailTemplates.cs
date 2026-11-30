@@ -14,7 +14,9 @@ public static class EmailTemplates
 {
     private const string Ink = "#14181f";
     private const string Muted = "#5b6472";
-    private const string Accent = "#c2410c";
+    // The app's primary color (--color-primary in web/src/app/globals.css). Mail clients ignore oklch and CSS
+    // variables, so it is repeated here as plain hex; keep the two in step.
+    private const string Accent = "#6366f1";
 
     public static EmailContent VerifyEmail(string name, string link) => Build(
         "Verify your Peregrinet email",
