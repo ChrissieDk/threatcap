@@ -35,9 +35,18 @@ public class RetentionOptions
     public int ResolvedIncidentDays { get; set; } = 180;
 
     public int IntervalHours { get; set; } = 24;
+
+    /// <summary>
+    /// Circuit breaker: a live run that would remove more than this share of the stored advisories deletes nothing
+    /// and logs a warning instead, so a bad setting or an unexpected data state cannot wipe the database.
+    /// </summary>
+    public int MaxAdvisoryDeletePercent { get; set; } = 25;
+
+    /// <summary>Runs below this many advisories are always allowed, so a small database is not blocked by the percentage.</summary>
+    public int MinAdvisoryDeleteAllowance { get; set; } = 200;
 }
 
-public sealed record RetentionResult(int Advisories, int Withdrawn, int Events, int Incidents);
+public sealed record RetentionResult(int Advisories, int Withdrawn, int Events, int Incidents, bool Blocked = false);
 
 /// <summary>
 /// Keeps the database bounded. Ingestion only limits what each sync reads, so without this stored
@@ -94,6 +103,62 @@ public sealed class RetentionService(
             .Select(d => (d.Ecosystem, d.Name))
             .ToHashSet();
 
+        // Count first, delete only if the run is within the circuit-breaker limit.
+        var (stale, withdrawn) = await PruneAdvisoriesAsync(
+            db, opts, projectPackages, staleCutoff, withdrawnCutoff, delete: false, ct);
+        var live = !opts.DryRun;
+        var blocked = false;
+        if (live)
+        {
+            var total = await db.Vulnerabilities.CountAsync(ct);
+            var limit = Math.Max(
+                Math.Max(0, opts.MinAdvisoryDeleteAllowance),
+                (int)((long)total * Math.Clamp(opts.MaxAdvisoryDeletePercent, 0, 100) / 100));
+            if (stale + withdrawn > limit)
+            {
+                blocked = true;
+                live = false;
+                logger.LogWarning(
+                    "Retention BLOCKED: it would remove {Count} of {Total} advisories, over the {Percent}% safety limit. Nothing was deleted. Check the settings, or raise Retention__MaxAdvisoryDeletePercent if this is expected.",
+                    stale + withdrawn, total, opts.MaxAdvisoryDeletePercent);
+            }
+        }
+
+        if (live)
+        {
+            await PruneAdvisoriesAsync(db, opts, projectPackages, staleCutoff, withdrawnCutoff, delete: true, ct);
+        }
+
+        var eventCutoff = now.AddDays(-Math.Max(1, opts.EventDays));
+        var oldEvents = db.VulnerabilityEvents.Where(e => e.EventAt < eventCutoff
+            && (e.EventType == VulnerabilityEventType.AdvisoryUpdated
+                || e.EventType == VulnerabilityEventType.FixAvailable
+                || e.EventType == VulnerabilityEventType.SeverityChanged));
+        var events = await oldEvents.CountAsync(ct);
+
+        var incidentCutoff = now.AddDays(-Math.Max(1, opts.ResolvedIncidentDays));
+        var oldIncidents = db.SecurityIncidents.Where(i => i.Status == IncidentStatus.Resolved
+            && i.ResolvedAt != null && i.ResolvedAt < incidentCutoff);
+        var incidents = await oldIncidents.CountAsync(ct);
+
+        if (!opts.DryRun && !blocked)
+        {
+            db.VulnerabilityEvents.RemoveRange(await oldEvents.ToListAsync(ct));
+            db.SecurityIncidents.RemoveRange(await oldIncidents.ToListAsync(ct));
+            await db.SaveChangesAsync(ct);
+        }
+
+        var result = new RetentionResult(stale, withdrawn, events, incidents, blocked);
+        logger.LogInformation(
+            "Retention {Mode}: {Advisories} stale and {Withdrawn} withdrawn advisories, {Events} events, {Incidents} resolved incidents.",
+            opts.DryRun ? "dry run (nothing deleted)" : blocked ? "blocked (nothing deleted)" : "removed", result.Advisories, result.Withdrawn, result.Events, result.Incidents);
+        return result;
+    }
+
+    private async Task<(int Stale, int Withdrawn)> PruneAdvisoriesAsync(
+        ThreatwatchDbContext db, RetentionOptions opts, HashSet<(Core.Enums.Ecosystem Ecosystem, string Name)> projectPackages,
+        DateTimeOffset staleCutoff, DateTimeOffset withdrawnCutoff, bool delete, CancellationToken ct)
+    {
         int stale = 0, withdrawn = 0;
         Guid? last = null;
         while (true)
@@ -117,7 +182,7 @@ public sealed class RetentionService(
                 .ToList();
             withdrawn += doomed.Count(v => v.IsWithdrawn);
             stale += doomed.Count(v => !v.IsWithdrawn);
-            if (opts.DryRun || doomed.Count == 0)
+            if (!delete || doomed.Count == 0)
             {
                 db.ChangeTracker.Clear();
                 continue;
@@ -137,29 +202,6 @@ public sealed class RetentionService(
             db.ChangeTracker.Clear();
         }
 
-        var eventCutoff = now.AddDays(-Math.Max(1, opts.EventDays));
-        var oldEvents = db.VulnerabilityEvents.Where(e => e.EventAt < eventCutoff
-            && (e.EventType == VulnerabilityEventType.AdvisoryUpdated
-                || e.EventType == VulnerabilityEventType.FixAvailable
-                || e.EventType == VulnerabilityEventType.SeverityChanged));
-        var events = await oldEvents.CountAsync(ct);
-
-        var incidentCutoff = now.AddDays(-Math.Max(1, opts.ResolvedIncidentDays));
-        var oldIncidents = db.SecurityIncidents.Where(i => i.Status == IncidentStatus.Resolved
-            && i.ResolvedAt != null && i.ResolvedAt < incidentCutoff);
-        var incidents = await oldIncidents.CountAsync(ct);
-
-        if (!opts.DryRun)
-        {
-            db.VulnerabilityEvents.RemoveRange(await oldEvents.ToListAsync(ct));
-            db.SecurityIncidents.RemoveRange(await oldIncidents.ToListAsync(ct));
-            await db.SaveChangesAsync(ct);
-        }
-
-        var result = new RetentionResult(stale, withdrawn, events, incidents);
-        logger.LogInformation(
-            "Retention {Mode}: {Advisories} stale and {Withdrawn} withdrawn advisories, {Events} events, {Incidents} resolved incidents.",
-            opts.DryRun ? "dry run (nothing deleted)" : "removed", result.Advisories, result.Withdrawn, result.Events, result.Incidents);
-        return result;
+        return (stale, withdrawn);
     }
 }

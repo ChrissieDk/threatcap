@@ -13,14 +13,16 @@ public class RetentionTests
 {
     private static readonly DateTimeOffset Now = new(2026, 11, 5, 0, 0, 0, TimeSpan.Zero);
 
-    private static (RetentionService Service, IServiceProvider Provider) Build(bool dryRun)
+    private static (RetentionService Service, IServiceProvider Provider) Build(bool dryRun, Action<RetentionOptions>? configure = null)
     {
         var services = new ServiceCollection();
         var dbName = Guid.NewGuid().ToString();
         services.AddDbContext<ThreatwatchDbContext>(o => o.UseInMemoryDatabase(dbName));
         var provider = services.BuildServiceProvider();
+        var opts = new RetentionOptions { DryRun = dryRun, PruneReviewedAdvisories = true };
+        configure?.Invoke(opts);
         var svc = new RetentionService(provider.GetRequiredService<IServiceScopeFactory>(),
-            Options.Create(new RetentionOptions { DryRun = dryRun, PruneReviewedAdvisories = true }), NullLogger<RetentionService>.Instance);
+            Options.Create(opts), NullLogger<RetentionService>.Instance);
         return (svc, provider);
     }
 
@@ -60,6 +62,34 @@ public class RetentionTests
             new SecurityIncident { Id = Guid.NewGuid(), Type = IncidentType.Outage, ExternalId = "a", VendorSlug = "v", VendorName = "V", Title = "old", Status = IncidentStatus.Resolved, StartedAt = Now.AddDays(-300), ResolvedAt = Now.AddDays(-299), CreatedAt = Now, UpdatedAt = Now },
             new SecurityIncident { Id = Guid.NewGuid(), Type = IncidentType.Outage, ExternalId = "b", VendorSlug = "v", VendorName = "V", Title = "open", Status = IncidentStatus.Investigating, StartedAt = Now.AddDays(-300), CreatedAt = Now, UpdatedAt = Now });
         await db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task CircuitBreakerBlocksARunThatWouldRemoveTooMuch_AndDeletesNothing()
+    {
+        // 2 of 7 advisories are doomed (28%), over a 10% limit with no small-database allowance.
+        var (svc, provider) = Build(dryRun: false, o => { o.MaxAdvisoryDeletePercent = 10; o.MinAdvisoryDeleteAllowance = 0; });
+        await Seed(provider);
+        var result = await svc.RunOnceAsync(Now, CancellationToken.None);
+
+        Assert.True(result.Blocked);
+        using var scope = provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ThreatwatchDbContext>();
+        Assert.Equal(7, await db.Vulnerabilities.CountAsync());
+        Assert.Equal(4, await db.VulnerabilityEvents.CountAsync());   // events and incidents are also left alone
+        Assert.Equal(2, await db.SecurityIncidents.CountAsync());
+    }
+
+    [Fact]
+    public async Task CircuitBreakerAllowsARunWithinTheLimit()
+    {
+        var (svc, provider) = Build(dryRun: false, o => { o.MaxAdvisoryDeletePercent = 30; o.MinAdvisoryDeleteAllowance = 0; });
+        await Seed(provider);
+        var result = await svc.RunOnceAsync(Now, CancellationToken.None);
+
+        Assert.False(result.Blocked);
+        using var scope = provider.CreateScope();
+        Assert.Equal(5, await scope.ServiceProvider.GetRequiredService<ThreatwatchDbContext>().Vulnerabilities.CountAsync());
     }
 
     [Fact]
