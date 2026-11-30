@@ -8,6 +8,7 @@ import type { OrganizationSummary, ProjectDetail, ProjectFinding, ProjectToken }
 import { EmptyState } from "@/components/empty-state"
 import { CiSync } from "@/components/projects/ci-sync"
 import { ExportFindings } from "@/components/projects/export-findings"
+import { ExportProjectMarkdown } from "@/components/projects/export-markdown"
 import { FindingTriage } from "@/components/projects/finding-triage"
 import { ProjectActions } from "@/components/projects/project-actions"
 import { RelativeTime } from "@/components/relative-time"
@@ -88,7 +89,10 @@ async function Detail({ params }: { params: Promise<{ id: string }> }) {
       <section aria-labelledby="findings-heading" className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
           <h2 id="findings-heading" className="text-sm font-semibold">Known vulnerabilities</h2>
-          <ExportFindings projectName={summary.name} findings={findings} />
+          <div className="flex gap-2">
+            <ExportProjectMarkdown detail={detail} />
+            <ExportFindings projectName={summary.name} findings={findings} />
+          </div>
         </div>
         {openFindings.length === 0 ? (
           <EmptyState

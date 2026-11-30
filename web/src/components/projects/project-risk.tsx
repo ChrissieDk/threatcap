@@ -1,5 +1,6 @@
 import Link from "next/link"
 import { Flame } from "lucide-react"
+import { ExportOverviewMarkdown } from "@/components/projects/export-markdown"
 import { SeverityBadge } from "@/components/severity-badge"
 import type { ProjectOverview } from "@/lib/api/types"
 
@@ -24,9 +25,12 @@ export function ProjectRisk({ overview, compact = false }: { overview: ProjectOv
     <section aria-label="Affecting your projects" className="border-line bg-surface rounded-md border p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="text-sm font-medium">Affecting your projects</h2>
-        <Link href="/projects" className="text-primary text-[11px] underline-offset-2 hover:underline">
-          {overview.projectCount} {overview.projectCount === 1 ? "project" : "projects"}
-        </Link>
+        <span className="flex items-center gap-3">
+          {overview.findingCount > 0 && <ExportOverviewMarkdown overview={overview} />}
+          <Link href="/projects" className="text-primary text-[11px] underline-offset-2 hover:underline">
+            {overview.projectCount} {overview.projectCount === 1 ? "project" : "projects"}
+          </Link>
+        </span>
       </div>
 
       {overview.findingCount === 0 ? (

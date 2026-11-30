@@ -2,6 +2,7 @@
 
 import Link from "next/link"
 import { Flame, RefreshCw, Users } from "lucide-react"
+import { ExportProjectMarkdownById } from "@/components/projects/export-markdown"
 import { RelativeTime } from "@/components/relative-time"
 import type { ProjectSummary } from "@/lib/api/types"
 
@@ -15,10 +16,10 @@ export function ProjectsList({ projects }: { projects: ProjectSummary[] }) {
       {projects.length > 0 && (
         <ul className="border-line divide-line divide-y rounded-md border">
           {projects.map((p) => (
-            <li key={p.id}>
+            <li key={p.id} className="flex items-center">
               <Link
                 href={`/projects/${p.id}`}
-                className="hover:bg-surface focus-visible:ring-primary/50 flex items-center gap-3 px-3 py-2.5 focus-visible:ring-2 focus-visible:outline-none"
+                className="hover:bg-surface focus-visible:ring-primary/50 flex min-w-0 flex-1 items-center gap-3 py-2.5 pl-3 focus-visible:ring-2 focus-visible:outline-none"
               >
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[13px] font-medium">{p.name}</p>
@@ -49,6 +50,9 @@ export function ProjectsList({ projects }: { projects: ProjectSummary[] }) {
                 </span>
                 <RelativeTime iso={p.updatedAt} />
               </Link>
+              <span className="shrink-0 px-3">
+                <ExportProjectMarkdownById id={p.id} name={p.name} />
+              </span>
             </li>
           ))}
         </ul>
