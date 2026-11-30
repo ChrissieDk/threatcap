@@ -1,7 +1,7 @@
 "use client"
 
 import Link from "next/link"
-import { Flame } from "lucide-react"
+import { Flame, RefreshCw, Users } from "lucide-react"
 import { RelativeTime } from "@/components/relative-time"
 import type { ProjectSummary } from "@/lib/api/types"
 
@@ -23,7 +23,18 @@ export function ProjectsList({ projects }: { projects: ProjectSummary[] }) {
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[13px] font-medium">{p.name}</p>
                   <p className="text-muted-foreground mt-0.5 text-[11px]">
-                    {p.dependencyCount} dependencies · {p.sourceFiles.join(", ")}
+                    {p.dependencyCount} dependencies{p.sourceFiles.length > 0 && <> · {p.sourceFiles.join(", ")}</>}
+                    {p.organizationName && (
+                      <span className="ml-1.5 inline-flex items-center gap-1">
+                        · <Users className="size-3" aria-hidden /> {p.organizationName}
+                      </span>
+                    )}
+                    {p.lastPushedAt && (
+                      <span className="ml-1.5 inline-flex items-center gap-1">
+                        · <RefreshCw className="size-3" aria-hidden /> synced from {p.lastPushSource ?? "CI"}
+                      </span>
+                    )}
+                    {!p.lastPushedAt && p.dependencyCount === 0 && " · waiting for the first push"}
                   </p>
                 </div>
                 {p.knownExploitedCount > 0 && (

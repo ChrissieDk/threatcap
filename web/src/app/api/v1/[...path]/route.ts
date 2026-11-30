@@ -58,12 +58,16 @@ async function proxyRequest(
     headers,
     body: request.method === "GET" ? undefined : await request.arrayBuffer(),
     cache: "no-store",
+    // Sign-in with GitHub answers with redirects meant for the browser; hand them on instead of following them.
+    redirect: "manual",
     signal: AbortSignal.timeout(20_000),
   })
 
   const responseHeaders = new Headers({ "Cache-Control": "no-store" })
   const responseType = upstream.headers.get("content-type")
   if (responseType) responseHeaders.set("content-type", responseType)
+  const location = upstream.headers.get("location")
+  if (location && upstream.status >= 300 && upstream.status < 400) responseHeaders.set("location", location)
   for (const setCookie of upstream.headers.getSetCookie()) {
     responseHeaders.append("set-cookie", setCookie)
   }

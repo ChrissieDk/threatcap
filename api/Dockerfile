@@ -13,7 +13,8 @@ FROM mcr.microsoft.com/dotnet/aspnet:8.0
 WORKDIR /app
 COPY --from=build /app .
 # Data Protection keys live in /app/data-protection-keys (mounted as a volume); the image's non-root user owns it.
-RUN mkdir -p /app/data-protection-keys && chown -R $APP_UID /app/data-protection-keys
+# OSV archives (several hundred MB each) are unpacked in /app/osv-work, also a volume, so they land on disk instead of RAM-backed /tmp.
+RUN mkdir -p /app/data-protection-keys /app/osv-work && chown -R $APP_UID /app/data-protection-keys /app/osv-work
 USER $APP_UID
 ENV ASPNETCORE_URLS=http://+:5080 \
     ASPNETCORE_ENVIRONMENT=Production \

@@ -6,6 +6,7 @@ import { useRouter, useSearchParams } from "next/navigation"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { REQUEST_HEADER, safeNextPath } from "@/lib/auth"
+import type { RegistrationStatus } from "@/lib/api/types"
 
 type Mode = "login" | "register"
 
@@ -19,25 +20,29 @@ export function AuthForm({ mode }: { mode: Mode }) {
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
   const [inviteCode, setInviteCode] = useState("")
-  const [signup, setSignup] = useState<{ open: boolean; inviteRequired: boolean }>({
+  const [signup, setSignup] = useState<RegistrationStatus>({
     open: true,
     inviteRequired: false,
+    passwordResetAvailable: false,
+    githubEnabled: false,
   })
   const isRegister = mode === "register"
+  const next = searchParams.get("next")
+  const nextQuery = next ? `?next=${encodeURIComponent(safeNextPath(next))}` : ""
+  const oauthError = OAUTH_ERRORS[searchParams.get("error") ?? ""]
 
   useEffect(() => {
-    if (!isRegister) return
     let cancelled = false
     fetch("/api/v1/auth/registration")
       .then((res) => (res.ok ? res.json() : null))
-      .then((body: { open: boolean; inviteRequired: boolean } | null) => {
+      .then((body: RegistrationStatus | null) => {
         if (body && !cancelled) setSignup(body)
       })
       .catch(() => {})
     return () => {
       cancelled = true
     }
-  }, [isRegister])
+  }, [])
 
   async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -69,7 +74,8 @@ export function AuthForm({ mode }: { mode: Mode }) {
         return
       }
 
-      router.push(isRegister ? "/preferences?welcome=1" : safeNextPath(searchParams.get("next")))
+      // A new account that arrived through a link (an invitation, say) goes back to it before onboarding.
+      router.push(isRegister && !next ? "/preferences?welcome=1" : safeNextPath(next))
       router.refresh()
     } catch {
       setError("Could not reach the server. Try again.")
@@ -90,6 +96,12 @@ export function AuthForm({ mode }: { mode: Mode }) {
             ? "Use an email you can access. You can verify it later to get alerts by email."
             : "Sign in with your email and password."}
         </p>
+
+        {oauthError && (
+          <p role="alert" className="text-severity-critical mt-3 text-xs">
+            {oauthError}
+          </p>
+        )}
 
         {isRegister && !signup.open && (
           <p role="status" className="text-muted-foreground mt-3 text-xs">
@@ -182,18 +194,45 @@ export function AuthForm({ mode }: { mode: Mode }) {
           {pending ? "Please wait…" : isRegister ? "Create account" : "Sign in"}
         </Button>
 
+        {!isRegister && signup.passwordResetAvailable && (
+          <p className="mt-3 text-xs">
+            <Link href="/forgot-password" className="text-primary hover:underline">
+              Forgot your password?
+            </Link>
+          </p>
+        )}
+
+        {signup.githubEnabled && (
+          <>
+            <div className="text-muted-foreground my-4 flex items-center gap-2 text-[11px]" aria-hidden>
+              <span className="bg-line h-px flex-1" /> or <span className="bg-line h-px flex-1" />
+            </div>
+            {/* A full navigation, not fetch: GitHub's consent screen replaces the page. */}
+            {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
+            <a
+              href="/api/v1/auth/github/start"
+              className="border-line-strong hover:bg-surface-2 focus-visible:ring-primary/50 flex h-9 w-full items-center justify-center gap-2 rounded-md border text-sm font-medium focus-visible:ring-2 focus-visible:outline-none"
+            >
+              Continue with GitHub
+            </a>
+            <p className="text-muted-foreground mt-2 text-[11px]">
+              We only read your name and verified email address. No access to your repositories.
+            </p>
+          </>
+        )}
+
         <p className="text-muted-foreground mt-4 text-xs">
           {isRegister ? (
             <>
               Already have an account?{" "}
-              <Link href="/login" className="text-primary hover:underline">
+              <Link href={`/login${nextQuery}`} className="text-primary hover:underline">
                 Sign in
               </Link>
             </>
           ) : (
             <>
               Need an account?{" "}
-              <Link href="/register" className="text-primary hover:underline">
+              <Link href={`/register${nextQuery}`} className="text-primary hover:underline">
                 Create one
               </Link>
             </>
@@ -202,6 +241,15 @@ export function AuthForm({ mode }: { mode: Mode }) {
       </form>
     </main>
   )
+}
+
+const OAUTH_ERRORS: Record<string, string> = {
+  github_state: "The GitHub sign-in expired or was interrupted. Try again.",
+  github_unavailable: "GitHub could not be reached. Try again in a moment.",
+  github_no_verified_email: "Your GitHub account has no verified primary email address, so we cannot sign you in with it.",
+  github_failed: "Signing in with GitHub failed. Try again, or use your email and password.",
+  registration_closed: "Sign-up is currently closed, and no account exists for that GitHub email.",
+  locked: "This account is temporarily locked. Try again in 15 minutes.",
 }
 
 async function readError(res: Response): Promise<string> {

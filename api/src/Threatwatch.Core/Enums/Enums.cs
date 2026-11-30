@@ -120,3 +120,10 @@ public enum TriageStatus
     Snoozed = 1,
     Ignored = 2,
 }
+
+public enum OrganizationRole
+{
+    Member = 0,
+    Admin = 1,
+    Owner = 2,
+}

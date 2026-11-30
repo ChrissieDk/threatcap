@@ -20,7 +20,7 @@ public class RetentionTests
         services.AddDbContext<ThreatwatchDbContext>(o => o.UseInMemoryDatabase(dbName));
         var provider = services.BuildServiceProvider();
         var svc = new RetentionService(provider.GetRequiredService<IServiceScopeFactory>(),
-            Options.Create(new RetentionOptions { DryRun = dryRun }), NullLogger<RetentionService>.Instance);
+            Options.Create(new RetentionOptions { DryRun = dryRun, PruneReviewedAdvisories = true }), NullLogger<RetentionService>.Instance);
         return (svc, provider);
     }
 

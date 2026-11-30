@@ -25,6 +25,10 @@ public class ThreatwatchDbContext(DbContextOptions<ThreatwatchDbContext> options
     public DbSet<Project> Projects => Set<Project>();
     public DbSet<ProjectDependency> ProjectDependencies => Set<ProjectDependency>();
     public DbSet<FindingTriage> FindingTriages => Set<FindingTriage>();
+    public DbSet<ProjectToken> ProjectTokens => Set<ProjectToken>();
+    public DbSet<Organization> Organizations => Set<Organization>();
+    public DbSet<OrganizationMember> OrganizationMembers => Set<OrganizationMember>();
+    public DbSet<OrganizationInvite> OrganizationInvites => Set<OrganizationInvite>();
 
     public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
     {
@@ -206,8 +210,45 @@ public class ThreatwatchDbContext(DbContextOptions<ThreatwatchDbContext> options
         modelBuilder.Entity<Project>(b =>
         {
             b.HasIndex(x => x.UserId);
+            b.HasIndex(x => x.OrganizationId);
             b.HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
+            b.HasOne(x => x.Organization).WithMany().HasForeignKey(x => x.OrganizationId).OnDelete(DeleteBehavior.Cascade);
             b.Property(x => x.Name).HasMaxLength(80);
+            b.Property(x => x.LastPushSource).HasMaxLength(100);
+        });
+
+        modelBuilder.Entity<ProjectToken>(b =>
+        {
+            b.HasIndex(x => x.TokenHash).IsUnique();
+            b.HasIndex(x => x.ProjectId);
+            b.HasOne(x => x.Project).WithMany(p => p.Tokens).HasForeignKey(x => x.ProjectId).OnDelete(DeleteBehavior.Cascade);
+            b.Property(x => x.Name).HasMaxLength(80);
+            b.Property(x => x.Prefix).HasMaxLength(16);
+            b.Property(x => x.TokenHash).HasMaxLength(64);
+        });
+
+        modelBuilder.Entity<Organization>(b =>
+        {
+            b.Property(x => x.Name).HasMaxLength(80);
+        });
+
+        modelBuilder.Entity<OrganizationMember>(b =>
+        {
+            b.HasIndex(x => new { x.OrganizationId, x.UserId }).IsUnique();
+            b.HasIndex(x => x.UserId);
+            b.HasOne(x => x.Organization).WithMany(o => o.Members).HasForeignKey(x => x.OrganizationId).OnDelete(DeleteBehavior.Cascade);
+            b.HasOne(x => x.User).WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
+            b.Property(x => x.Role).HasConversion<string>();
+        });
+
+        modelBuilder.Entity<OrganizationInvite>(b =>
+        {
+            b.HasIndex(x => x.TokenHash).IsUnique();
+            b.HasIndex(x => x.OrganizationId);
+            b.HasOne(x => x.Organization).WithMany().HasForeignKey(x => x.OrganizationId).OnDelete(DeleteBehavior.Cascade);
+            b.Property(x => x.Role).HasConversion<string>();
+            b.Property(x => x.Email).HasMaxLength(254);
+            b.Property(x => x.TokenHash).HasMaxLength(64);
         });
 
         modelBuilder.Entity<ProjectDependency>(b =>
@@ -229,6 +270,8 @@ public class ThreatwatchDbContext(DbContextOptions<ThreatwatchDbContext> options
             b.HasOne(x => x.Project).WithMany().HasForeignKey(x => x.ProjectId).OnDelete(DeleteBehavior.Cascade);
             b.HasOne(x => x.Vulnerability).WithMany().HasForeignKey(x => x.VulnerabilityId).OnDelete(DeleteBehavior.Cascade);
             b.Property(x => x.Status).HasConversion<string>();
+            b.Property(x => x.Note).HasMaxLength(500);
+            b.Property(x => x.DecidedByName).HasMaxLength(80);
         });
     }
 }

@@ -2,10 +2,11 @@ import { Suspense } from "react"
 import Link from "next/link"
 import { notFound, redirect } from "next/navigation"
 import { connection } from "next/server"
-import { ChevronLeft, Flame } from "lucide-react"
+import { ChevronLeft, Flame, Users } from "lucide-react"
 import { ApiError, apiGet } from "@/lib/api/client"
-import type { ProjectDetail, ProjectFinding } from "@/lib/api/types"
+import type { OrganizationSummary, ProjectDetail, ProjectFinding, ProjectToken } from "@/lib/api/types"
 import { EmptyState } from "@/components/empty-state"
+import { CiSync } from "@/components/projects/ci-sync"
 import { ExportFindings } from "@/components/projects/export-findings"
 import { FindingTriage } from "@/components/projects/finding-triage"
 import { ProjectActions } from "@/components/projects/project-actions"
@@ -34,6 +35,10 @@ async function Detail({ params }: { params: Promise<{ id: string }> }) {
     )
   }
 
+  const [tokens, organizations] = await Promise.all([
+    apiGet<ProjectToken[]>(`/api/v1/projects/${encodeURIComponent(id)}/tokens`).catch(() => []),
+    apiGet<OrganizationSummary[]>("/api/v1/organizations").catch(() => []),
+  ])
   const { summary, findings, dependencies } = detail
   const openFindings = findings.filter((f) => f.triage === null)
   const triagedFindings = findings.filter((f) => f.triage !== null)
@@ -48,8 +53,14 @@ async function Detail({ params }: { params: Promise<{ id: string }> }) {
         </Link>
         <h1 className="text-base font-semibold">{summary.name}</h1>
         <p className="text-muted-foreground mt-0.5 text-xs">
-          {summary.dependencyCount} dependencies ({summary.directCount} direct) · {summary.sourceFiles.join(", ")} · updated{" "}
+          {summary.dependencyCount} dependencies ({summary.directCount} direct)
+          {summary.sourceFiles.length > 0 && <> · {summary.sourceFiles.join(", ")}</>} · updated{" "}
           <RelativeTime iso={summary.updatedAt} />
+          {summary.organizationName && (
+            <span className="ml-1.5 inline-flex items-center gap-1">
+              · <Users className="size-3" aria-hidden /> shared with {summary.organizationName}
+            </span>
+          )}
         </p>
       </div>
 
@@ -65,6 +76,13 @@ async function Detail({ params }: { params: Promise<{ id: string }> }) {
           Some results use the lowest version your declared range allows, so you may already be on a fixed one.
           Add a lockfile (package-lock.json, pnpm-lock.yaml, yarn.lock, Cargo.lock) for exact results.
         </p>
+      )}
+
+      {summary.dependencyCount === 0 && (
+        <EmptyState
+          title="No dependencies yet"
+          description="This project is waiting for its first push. Create a token below and run the example in your CI, or upload a file."
+        />
       )}
 
       <section aria-labelledby="findings-heading" className="flex flex-col gap-2">
@@ -96,6 +114,14 @@ async function Detail({ params }: { params: Promise<{ id: string }> }) {
         )}
       </section>
 
+      <CiSync
+        projectId={summary.id}
+        tokens={tokens}
+        canManage={summary.canManage}
+        lastPushedAt={summary.lastPushedAt}
+        lastPushSource={summary.lastPushSource}
+      />
+
       <section aria-labelledby="deps-heading" className="flex flex-col gap-2">
         <details className="border-line rounded-md border">
           <summary id="deps-heading" className="cursor-pointer px-3 py-2 text-sm font-semibold">
@@ -114,7 +140,13 @@ async function Detail({ params }: { params: Promise<{ id: string }> }) {
         </details>
       </section>
 
-      <ProjectActions id={summary.id} name={summary.name} />
+      <ProjectActions
+        id={summary.id}
+        name={summary.name}
+        canManage={summary.canManage}
+        organizationId={summary.organizationId}
+        organizations={organizations}
+      />
     </div>
   )
 }
@@ -140,6 +172,12 @@ function FindingList({ findings, projectId, bare }: { findings: ProjectFinding[]
                 <span className="text-muted-foreground"> · snoozed until {new Date(f.snoozedUntil).toLocaleDateString("en-GB")}</span>
               )}
             </p>
+            {f.triage !== null && (f.triageBy || f.triageNote) && (
+              <p className="text-muted-foreground mt-1 text-[11px]">
+                {f.triageBy && <>{f.triage} by {f.triageBy}</>}
+                {f.triageNote && <> · “{f.triageNote}”</>}
+              </p>
+            )}
           </div>
           {f.isKnownExploited && <Flame className="text-severity-high size-3.5 shrink-0" aria-label="Actively exploited" />}
           <FindingTriage projectId={projectId} vulnerabilityId={f.vulnerabilityId} triage={f.triage} />

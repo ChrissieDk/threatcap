@@ -23,35 +23,70 @@ public class PublicStatsServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Counts_only_advisories_picked_up_since_the_date_and_skips_withdrawn_ones()
-    {
-        var since = new DateTimeOffset(2026, 11, 13, 0, 0, 0, TimeSpan.Zero);
-        Add("old", since.AddDays(-1));
-        Add("a", since.AddHours(1));
-        Add("b", since.AddDays(2));
-        Add("withdrawn", since.AddDays(1), withdrawn: true);
-
-        var result = await new PublicStatsService(_db).GetAsync(since, default);
-
-        Assert.Equal((2, since), (result.VulnerabilitiesPickedUp, result.Since));
-    }
-
-    [Fact]
-    public async Task Without_a_date_counts_everything_and_reports_the_first_ingest()
+    public async Task Counts_every_advisory_ever_picked_up_and_skips_withdrawn_ones()
     {
         var first = new DateTimeOffset(2026, 10, 1, 0, 0, 0, TimeSpan.Zero);
         Add("a", first);
         Add("b", first.AddDays(5));
+        Add("withdrawn", first.AddDays(1), withdrawn: true);
 
-        var result = await new PublicStatsService(_db).GetAsync(null, default);
+        var result = await new PublicStatsService(_db).GetAsync(default);
 
         Assert.Equal((2, (DateTimeOffset?)first), (result.VulnerabilitiesPickedUp, result.Since));
     }
 
     [Fact]
-    public async Task Empty_database_has_no_start_date()
+    public async Task Advisories_removed_by_retention_stay_in_the_total()
     {
-        var result = await new PublicStatsService(_db).GetAsync(null, default);
+        Add("a", DateTimeOffset.UtcNow);
+        await PublicStatsService.AddPrunedAsync(_db, 40, default);
+        await PublicStatsService.AddPrunedAsync(_db, 2, default);
+        await PublicStatsService.AddPrunedAsync(_db, 0, default);
+
+        var result = await new PublicStatsService(_db).GetAsync(default);
+
+        Assert.Equal(43, result.VulnerabilitiesPickedUp);
+    }
+
+    [Fact]
+    public async Task Empty_database_has_no_start_date_and_no_incidents()
+    {
+        var result = await new PublicStatsService(_db).GetAsync(default);
         Assert.Equal((0, (DateTimeOffset?)null), (result.VulnerabilitiesPickedUp, result.Since));
+        Assert.Empty(result.RecentIncidents);
+    }
+
+    [Fact]
+    public async Task Lists_the_newest_incidents_with_only_vendor_and_a_bounded_title()
+    {
+        var now = DateTimeOffset.UtcNow;
+        for (var i = 0; i < 20; i++)
+        {
+            _db.SecurityIncidents.Add(new SecurityIncident
+            {
+                Id = Guid.NewGuid(), Title = i == 19 ? new string('x', 500) : $"Incident {i}", ExternalId = $"e{i}",
+                VendorSlug = "npm", VendorName = "npm", StartedAt = now.AddHours(-20 + i), CreatedAt = now, UpdatedAt = now,
+            });
+        }
+
+        await _db.SaveChangesAsync();
+        var result = await new PublicStatsService(_db).GetAsync(default);
+
+        Assert.Equal(12, result.RecentIncidents.Count);
+        Assert.Equal(120, result.RecentIncidents[0].Title.Length);
+        Assert.Equal("Incident 18", result.RecentIncidents[1].Title);
+    }
+
+    [Fact]
+    public void Incidents_are_deduplicated_and_rotate_through_vendors()
+    {
+        var list = PublicStatsService.Interleave([
+            new("Cloudflare", "R2 errors"), new("Cloudflare", "R2 errors"), new("Cloudflare", "Workers down"),
+            new("GitHub", "Actions"), new("npm", "Registry"),
+        ]);
+
+        Assert.Equal(
+            ["Cloudflare|R2 errors", "GitHub|Actions", "npm|Registry", "Cloudflare|Workers down"],
+            list.Select(i => $"{i.Vendor}|{i.Title}").ToArray());
     }
 }

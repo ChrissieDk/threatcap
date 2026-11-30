@@ -3,6 +3,7 @@ import { apiUrl } from "@/lib/api/client"
 export type PublicStats = {
   vulnerabilitiesPickedUp: number
   since: string | null
+  recentIncidents: { vendor: string; title: string }[]
 }
 
 /**

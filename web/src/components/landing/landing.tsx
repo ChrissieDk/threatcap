@@ -1,11 +1,28 @@
+import { Suspense } from "react"
 import Link from "next/link"
 import { LogoMark } from "@/components/brand/logo-mark"
 import "./landing.css"
 import { FollowTile, MotionRoot, ScrollBar, Story, TryIt } from "./motion"
-import { HeroProof, IncidentTicker, TableRows, Terminal } from "./proofs"
+import { HeroProof, IncidentTicker, PushLine, TableRows, TriageRows } from "./proofs"
 import type { PublicStats } from "@/lib/api/public-stats"
 
-export function Landing({ stats }: { stats?: PublicStats | null }) {
+/** Streamed in as the stats arrive, so a slow API never holds up the rest of the page. */
+async function PickupCount({ stats }: { stats: Promise<PublicStats | null> }) {
+  const data = await stats
+  if (!data || data.vulnerabilitiesPickedUp <= 0) return null
+  return (
+    <p className="lp-pickup">
+      <strong className="lp-measured">{data.vulnerabilitiesPickedUp.toLocaleString("en-GB")}</strong>{" "}
+      vulnerabilities picked up so far
+    </p>
+  )
+}
+
+async function LiveIncidentTicker({ stats }: { stats: Promise<PublicStats | null> }) {
+  return <IncidentTicker incidents={(await stats)?.recentIncidents} />
+}
+
+export function Landing({ stats }: { stats: Promise<PublicStats | null> }) {
   return (
     <MotionRoot>
       <header className="lp-nav">
@@ -18,7 +35,6 @@ export function Landing({ stats }: { stats?: PublicStats | null }) {
             <a href="#how">How it works</a>
             <a href="#try">Try it</a>
             <a href="#toolbox">Toolbox</a>
-            <a href="#self-host">Self-host</a>
           </nav>
           <div className="lp-nav__cta">
             <Link href="/login" className="lp-btn lp-btn--sm">Sign in</Link>
@@ -40,13 +56,10 @@ export function Landing({ stats }: { stats?: PublicStats | null }) {
                 <Link href="/register" className="lp-btn lp-btn--primary">Create account</Link>
                 <Link href="/login" className="lp-btn">Sign in</Link>
               </div>
-              <p className="lp-terms">Free to run. Your lockfile is read, never stored.</p>
-              {stats && stats.vulnerabilitiesPickedUp > 0 && (
-                <p className="lp-pickup">
-                  <strong className="lp-measured">{stats.vulnerabilitiesPickedUp.toLocaleString("en-GB")}</strong>{" "}
-                  vulnerabilities picked up so far
-                </p>
-              )}
+              <p className="lp-terms">Free to use. Sign in with email or GitHub. Your lockfile is read, never stored.</p>
+              <Suspense fallback={<p className="lp-pickup" aria-hidden="true">&nbsp;</p>}>
+                <PickupCount stats={stats} />
+              </Suspense>
             </div>
             <HeroProof />
           </div>
@@ -77,7 +90,9 @@ export function Landing({ stats }: { stats?: PublicStats | null }) {
               <article className="lp-tile" data-reveal style={{ ["--i" as string]: 1 }}>
                 <h3>Know when npm is down.</h3>
                 <p>GitHub, npm, PyPI, Cloudflare, Docker.</p>
-                <IncidentTicker />
+                <Suspense fallback={<IncidentTicker />}>
+                  <LiveIncidentTicker stats={stats} />
+                </Suspense>
               </article>
 
               <article className="lp-tile" data-reveal style={{ ["--i" as string]: 2 }}>
@@ -85,11 +100,33 @@ export function Landing({ stats }: { stats?: PublicStats | null }) {
                 <FollowTile />
               </article>
 
-              <article className="lp-tile lp-tile--wide lp-tile--code" id="self-host" data-reveal style={{ ["--i" as string]: 3 }}>
-                <h3>Run it yourself.</h3>
-                <p>No paid services.</p>
-                <Terminal />
+              <article className="lp-tile lp-tile--wide lp-tile--code" data-reveal style={{ ["--i" as string]: 3 }}>
+                <h3>Stays current from CI.</h3>
+                <p>No repository access. Your pipeline sends the lockfile to a token that can only update one project.</p>
+                <PushLine />
               </article>
+
+              <article className="lp-tile" data-reveal style={{ ["--i" as string]: 3 }}>
+                <h3>Share with your team.</h3>
+                <p>One list of projects, one set of triage decisions, alerts to each person&apos;s own phone or inbox.</p>
+              </article>
+
+              <article className="lp-tile lp-tile--wide" data-reveal style={{ ["--i" as string]: 3 }}>
+                <h3>Decide once, stay quiet.</h3>
+                <p>Acknowledge a finding, snooze it for 7, 30 or 90 days, or ignore it with a note. It leaves your counts and alerts, comes back when a snooze ends, and your team sees who decided and why.</p>
+                <TriageRows />
+              </article>
+
+              <article className="lp-tile" data-reveal style={{ ["--i" as string]: 3 }}>
+                <h3>Alerts that find you.</h3>
+                <p>Push, ntfy, email or a webhook, sent once, batched or as a daily digest. Triaged findings stay silent.</p>
+              </article>
+
+              <article className="lp-tile lp-tile--wide" data-reveal style={{ ["--i" as string]: 3 }}>
+                <h3>Pinned to an old release? Still covered.</h3>
+                <p>Every advisory from the last 90 days, plus the full history of each package your projects use, so an old version is matched against old CVEs too.</p>
+              </article>
+
             </div>
           </div>
         </section>

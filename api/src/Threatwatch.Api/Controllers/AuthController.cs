@@ -24,9 +24,11 @@ public class AuthController(
     SignInManager<UserAccount> signIn,
     IngestionRunner ingestion,
     SmtpMailer mailer,
+    Threatwatch.Core.Organizations.OrganizationService organizations,
     IMemoryCache cache,
     IOptions<AlertOptions> alertOptions,
     IOptions<RegistrationOptions> registration,
+    IOptions<GitHubAuthOptions> githubOptions,
     ILogger<AuthController> logger) : ControllerBase
 {
     private static readonly TimeSpan VerificationResendCooldown = TimeSpan.FromSeconds(60);
@@ -43,6 +45,8 @@ public class AuthController(
     {
         open = registration.Value.RegistrationOpen,
         inviteRequired = registration.Value.RegistrationOpen && registration.Value.HasInviteCode,
+        passwordResetAvailable = mailer.IsConfigured,
+        githubEnabled = githubOptions.Value.IsConfigured,
     });
 
     [HttpPost("register")]
@@ -253,6 +257,194 @@ public class AuthController(
         return NoContent();
     }
 
+    [HttpPost("forgot-password")]
+    [AllowAnonymous]
+    public async Task<IActionResult> ForgotPassword([FromBody] ForgotPasswordRequest? request)
+    {
+        if (!HasBrowserHeader())
+        {
+            return MissingHeader();
+        }
+
+        // The answer never depends on whether the address has an account.
+        var response = Ok(new { sent = true });
+        var email = request?.Email?.Trim() ?? "";
+        if (!mailer.IsConfigured || !AccountRules.IsValidEmail(email))
+        {
+            return mailer.IsConfigured
+                ? response
+                : ApiError.ToResult(ApiError.Validation("Password reset by email is not available on this server."), StatusCodes.Status400BadRequest);
+        }
+
+        var cooldown = $"forgot-password:{email.ToLowerInvariant()}";
+        if (cache.TryGetValue(cooldown, out _))
+        {
+            return response;
+        }
+
+        cache.Set(cooldown, true, VerificationResendCooldown);
+        var user = await users.FindByEmailAsync(email);
+        if (user is null)
+        {
+            return response;
+        }
+
+        try
+        {
+            var raw = await users.GeneratePasswordResetTokenAsync(user);
+            var token = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(raw));
+            var link = $"{alertOptions.Value.WebBaseUrl.TrimEnd('/')}/reset-password?uid={user.Id}&token={token}";
+            await mailer.SendAsync(user.Email!, EmailTemplates.PasswordReset(user.DisplayName, link), HttpContext.RequestAborted);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Could not send a password reset email for user {UserId}.", user.Id);
+        }
+
+        return response;
+    }
+
+    [HttpPost("reset-password")]
+    [AllowAnonymous]
+    public async Task<IActionResult> ResetPassword([FromBody] ResetPasswordRequest? request)
+    {
+        if (!HasBrowserHeader())
+        {
+            return MissingHeader();
+        }
+
+        var failure = ApiError.ToResult(
+            ApiError.Validation("This reset link is invalid or has expired."), StatusCodes.Status400BadRequest);
+        if (string.IsNullOrWhiteSpace(request?.UserId) || string.IsNullOrWhiteSpace(request.Token) || request.Token.Length > 2000)
+        {
+            return failure;
+        }
+
+        var password = request.NewPassword ?? "";
+        if (password.Length == 0 || password.Length > AccountRules.MaxPasswordLength)
+        {
+            return PasswordRequirements();
+        }
+
+        var user = await users.FindByIdAsync(request.UserId);
+        if (user is null)
+        {
+            return failure;
+        }
+
+        string token;
+        try
+        {
+            token = Encoding.UTF8.GetString(WebEncoders.Base64UrlDecode(request.Token));
+        }
+        catch (FormatException)
+        {
+            return failure;
+        }
+
+        var result = await users.ResetPasswordAsync(user, token, password);
+        if (!result.Succeeded)
+        {
+            return result.Errors.Any(e => e.Code == "InvalidToken")
+                ? failure
+                : ApiError.ToResult(ApiError.Validation(string.Join(" ", result.Errors.Select(e => e.Description))), StatusCodes.Status400BadRequest);
+        }
+
+        // Receiving the link proves the address, and a reset should end any lockout.
+        if (!user.EmailConfirmed)
+        {
+            user.EmailConfirmed = true;
+            await users.UpdateAsync(user);
+        }
+
+        await users.ResetAccessFailedCountAsync(user);
+        await users.SetLockoutEndDateAsync(user, null);
+        return Ok(new { reset = true });
+    }
+
+    [HttpPost("change-password")]
+    public async Task<IActionResult> ChangePassword([FromBody] ChangePasswordRequest? request)
+    {
+        if (!HasBrowserHeader())
+        {
+            return MissingHeader();
+        }
+
+        var user = await users.GetUserAsync(User);
+        if (user is null)
+        {
+            return ApiError.ToResult(new ApiError("unauthorized", "Sign in required."), StatusCodes.Status401Unauthorized);
+        }
+
+        var current = request?.CurrentPassword ?? "";
+        var next = request?.NewPassword ?? "";
+        if (current.Length is 0 or > AccountRules.MaxPasswordLength || next.Length is 0 or > AccountRules.MaxPasswordLength)
+        {
+            return PasswordRequirements();
+        }
+
+        var result = await users.ChangePasswordAsync(user, current, next);
+        if (!result.Succeeded)
+        {
+            return result.Errors.Any(e => e.Code == "PasswordMismatch")
+                ? ApiError.ToResult(ApiError.Validation("Your current password is not correct."), StatusCodes.Status400BadRequest)
+                : ApiError.ToResult(ApiError.Validation(string.Join(" ", result.Errors.Select(e => e.Description))), StatusCodes.Status400BadRequest);
+        }
+
+        await signIn.RefreshSignInAsync(user);
+        if (mailer.IsConfigured && user.EmailConfirmed)
+        {
+            try
+            {
+                await mailer.SendAsync(user.Email!, EmailTemplates.PasswordChanged(user.DisplayName, $"{alertOptions.Value.WebBaseUrl.TrimEnd('/')}/account"), HttpContext.RequestAborted);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex, "Could not send the password-changed notice for user {UserId}.", user.Id);
+            }
+        }
+
+        return NoContent();
+    }
+
+    /// <summary>Permanently deletes the account and everything that belongs to it. Needs the current password.</summary>
+    [HttpDelete("account")]
+    public async Task<IActionResult> DeleteAccount([FromBody] DeleteAccountRequest? request, CancellationToken ct)
+    {
+        if (!HasBrowserHeader())
+        {
+            return MissingHeader();
+        }
+
+        var user = await users.GetUserAsync(User);
+        if (user is null)
+        {
+            return ApiError.ToResult(new ApiError("unauthorized", "Sign in required."), StatusCodes.Status401Unauthorized);
+        }
+
+        var password = request?.Password ?? "";
+        if (password.Length is 0 or > AccountRules.MaxPasswordLength
+            || !await users.CheckPasswordAsync(user, password))
+        {
+            return ApiError.ToResult(ApiError.Validation("Your password is not correct."), StatusCodes.Status400BadRequest);
+        }
+
+        await organizations.PrepareUserDeletionAsync(user.Id, ct);
+        var result = await users.DeleteAsync(user);
+        if (!result.Succeeded)
+        {
+            logger.LogError("Could not delete user {UserId}: {Errors}", user.Id, string.Join(", ", result.Errors.Select(e => e.Code)));
+            return ApiError.ToResult(new ApiError("server_error", "Could not delete the account."), StatusCodes.Status500InternalServerError);
+        }
+
+        await signIn.SignOutAsync();
+        return NoContent();
+    }
+
+    private IActionResult PasswordRequirements() => ApiError.ToResult(
+        ApiError.Validation($"Password must be {AccountRules.MinPasswordLength}–{AccountRules.MaxPasswordLength} characters and include uppercase, lowercase, a number, and a symbol."),
+        StatusCodes.Status400BadRequest);
+
     [HttpGet("me")]
     public async Task<IActionResult> Me()
     {
@@ -276,11 +468,7 @@ public class AuthController(
             var raw = await users.GenerateEmailConfirmationTokenAsync(user);
             var token = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(raw));
             var link = $"{alertOptions.Value.WebBaseUrl.TrimEnd('/')}/verify-email?uid={user.Id}&token={token}";
-            await mailer.SendAsync(
-                user.Email!,
-                "Verify your Peregrinet email",
-                $"Hi {user.DisplayName},\n\nConfirm your email address to receive Peregrinet alerts by email:\n\n{link}\n\nThe link expires in 24 hours. If you did not create this account you can ignore this message.",
-                ct);
+            await mailer.SendAsync(user.Email!, EmailTemplates.VerifyEmail(user.DisplayName, link), ct);
             return null;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -324,4 +512,12 @@ public class AuthController(
     public sealed record LoginRequest(string? Email, string? Password);
 
     public sealed record ConfirmEmailRequest(string? UserId, string? Token);
+
+    public sealed record ForgotPasswordRequest(string? Email);
+
+    public sealed record ResetPasswordRequest(string? UserId, string? Token, string? NewPassword);
+
+    public sealed record ChangePasswordRequest(string? CurrentPassword, string? NewPassword);
+
+    public sealed record DeleteAccountRequest(string? Password);
 }

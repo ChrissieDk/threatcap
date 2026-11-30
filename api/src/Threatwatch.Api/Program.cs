@@ -63,7 +63,12 @@ builder.Services.AddIdentity<UserAccount, IdentityRole<Guid>>(options =>
         options.Lockout.MaxFailedAccessAttempts = 5;
         options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(15);
     })
-    .AddEntityFrameworkStores<ThreatwatchDbContext>();
+    .AddEntityFrameworkStores<ThreatwatchDbContext>()
+    // Without the default providers no email-confirmation or password-reset token can be generated.
+    .AddDefaultTokenProviders();
+
+builder.Services.Configure<DataProtectionTokenProviderOptions>(options =>
+    options.TokenLifespan = TimeSpan.FromHours(24));
 
 builder.Services.ConfigureApplicationCookie(options =>
 {
@@ -82,6 +87,12 @@ builder.Services.ConfigureApplicationCookie(options =>
 });
 
 builder.Services.Configure<RegistrationOptions>(builder.Configuration.GetSection("Auth"));
+builder.Services.Configure<Threatwatch.Api.Controllers.GitHubAuthOptions>(builder.Configuration.GetSection("GitHub"));
+builder.Services.AddHttpClient(Threatwatch.Api.Controllers.GitHubAuthController.HttpClientName, client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(15);
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("Peregrinet");
+});
 builder.Services.AddAuthorization();
 builder.Services.AddMemoryCache();
 
@@ -123,6 +134,13 @@ builder.Services.AddRateLimiter(options =>
             Window = TimeSpan.FromMinutes(1),
             QueueLimit = 0,
         }));
+    options.AddPolicy("ingest", httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter($"ingest:{ClientPartitionKey(httpContext)}", _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 30,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0,
+        }));
     options.AddPolicy("writes", httpContext =>
         RateLimitPartition.GetFixedWindowLimiter($"writes:{ClientPartitionKey(httpContext)}", _ => new FixedWindowRateLimiterOptions
         {
@@ -145,6 +163,8 @@ builder.Services.AddScoped<IncidentQueryService>();
 builder.Services.AddScoped<PublicStatsService>();
 builder.Services.AddScoped<Threatwatch.Core.Projects.ProjectService>();
 builder.Services.AddScoped<Threatwatch.Core.Projects.TriageService>();
+builder.Services.AddScoped<Threatwatch.Core.Projects.ProjectTokenService>();
+builder.Services.AddScoped<Threatwatch.Core.Organizations.OrganizationService>();
 
 // Ingestion
 builder.Services.AddScoped<VulnerabilityUpserter>();

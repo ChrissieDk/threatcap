@@ -18,6 +18,13 @@ public class RetentionOptions
     /// <summary>Advisories not modified for this long are removed. Keep it above Osv:RetentionDays.</summary>
     public int AdvisoryDays { get; set; } = 180;
 
+    /// <summary>
+    /// Also prune reviewed advisories that are stale and affect no package in any project (default). Packages that
+    /// projects use are never pruned, and the OSV history pass re-imports their old advisories when a project starts
+    /// using a package, so the database stays bounded. When false only malicious-package entries are pruned.
+    /// </summary>
+    public bool PruneReviewedAdvisories { get; set; } = true;
+
     /// <summary>Withdrawn advisories are removed this long after their last modification.</summary>
     public int WithdrawnDays { get; set; } = 30;
 
@@ -94,7 +101,8 @@ public sealed class RetentionService(
             var batch = await db.Vulnerabilities
                 .Where(v => last == null || v.Id.CompareTo(last.Value) > 0)
                 .Where(v => (v.IsWithdrawn && v.ModifiedAt < withdrawnCutoff)
-                            || (!v.IsKnownExploited && v.ModifiedAt < staleCutoff))
+                            || (!v.IsKnownExploited && v.ModifiedAt < staleCutoff
+                                && (opts.PruneReviewedAdvisories || v.CanonicalId.StartsWith("MAL-"))))
                 .OrderBy(v => v.Id)
                 .Take(BatchSize)
                 .Include(v => v.AffectedPackages)
@@ -124,6 +132,8 @@ public sealed class RetentionService(
                 .ToListAsync(ct);
             db.Vulnerabilities.RemoveRange(full);
             await db.SaveChangesAsync(ct);
+            // The landing-page total counts what was ever picked up, so pruned advisories stay in it.
+            await Core.Services.PublicStatsService.AddPrunedAsync(db, full.Count(v => !v.IsWithdrawn), ct);
             db.ChangeTracker.Clear();
         }
 

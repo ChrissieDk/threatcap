@@ -193,17 +193,21 @@ public class SmtpMailer(IOptions<SmtpOptions> options, ILogger<SmtpMailer> logge
 {
     public bool IsConfigured => options.Value.IsConfigured;
 
-    public async Task SendAsync(string to, string subject, string body, CancellationToken ct)
+    public Task SendAsync(string to, EmailContent content, CancellationToken ct) =>
+        SendAsync(to, content.Subject, content.Text, ct, content.Html);
+
+    public async Task SendAsync(string to, string subject, string body, CancellationToken ct, string? html = null)
     {
         var smtp = options.Value;
         if (!smtp.IsConfigured) throw new AlertSendException("Email is not configured on this server.");
         if (string.IsNullOrWhiteSpace(to)) throw new AlertSendException("Account has no email address.");
 
         var mime = new MimeMessage();
-        mime.From.Add(new MailboxAddress(smtp.FromName, smtp.From));
+        mime.From.Add(new MailboxAddress(smtp.FromName, smtp.From!));
         mime.To.Add(MailboxAddress.Parse(to));
         mime.Subject = subject;
-        mime.Body = new TextPart("plain") { Text = body };
+        var builder = new BodyBuilder { TextBody = body, HtmlBody = html };
+        mime.Body = builder.ToMessageBody();
 
         var secure = smtp.Security.ToLowerInvariant() switch
         {
@@ -215,7 +219,7 @@ public class SmtpMailer(IOptions<SmtpOptions> options, ILogger<SmtpMailer> logge
         try
         {
             using var client = new SmtpClient { Timeout = 15_000 };
-            await client.ConnectAsync(smtp.Host, smtp.Port, secure, ct);
+            await client.ConnectAsync(smtp.Host!, smtp.Port, secure, ct);
             if (!string.IsNullOrEmpty(smtp.Username))
             {
                 await client.AuthenticateAsync(smtp.Username, smtp.Password ?? string.Empty, ct);
@@ -243,5 +247,5 @@ public sealed class EmailAlertSender(SmtpMailer mailer) : IAlertSender
     public AlertChannelType Type => AlertChannelType.Email;
 
     public Task SendAsync(AlertChannel channel, string? target, string? recipientEmail, AlertMessage message, CancellationToken ct) =>
-        mailer.SendAsync(recipientEmail ?? string.Empty, message.Subject, message.ToPlainText(), ct);
+        mailer.SendAsync(recipientEmail ?? string.Empty, EmailTemplates.Alert(message), ct);
 }

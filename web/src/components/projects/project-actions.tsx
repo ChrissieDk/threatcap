@@ -5,10 +5,22 @@ import { useRouter } from "next/navigation"
 import { Button } from "@/components/ui/button"
 import { FileDropzone, type DroppedFile } from "@/components/projects/file-dropzone"
 import { REQUEST_HEADER, endSession } from "@/lib/auth"
-import type { ProjectUploadResult } from "@/lib/api/types"
+import type { OrganizationSummary, ProjectUploadResult } from "@/lib/api/types"
 
 /** Add or replace files on a project, or delete it. */
-export function ProjectActions({ id, name }: { id: string; name: string }) {
+export function ProjectActions({
+  id,
+  name,
+  canManage = true,
+  organizationId = null,
+  organizations = [],
+}: {
+  id: string
+  name: string
+  canManage?: boolean
+  organizationId?: string | null
+  organizations?: OrganizationSummary[]
+}) {
   const router = useRouter()
   const [open, setOpen] = useState(false)
   const [files, setFiles] = useState<DroppedFile[]>([])
@@ -58,6 +70,18 @@ export function ProjectActions({ id, name }: { id: string; name: string }) {
     router.refresh()
   }
 
+  async function move(target: string) {
+    const res = await call("PUT", `/api/v1/projects/${id}/organization`, { organizationId: target || null })
+    if (!res) return
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: { message?: string } } | null
+      setNotice({ kind: "error", text: body?.error?.message ?? "Could not move the project." })
+      return
+    }
+    setNotice({ kind: "ok", text: target ? "Shared with the organisation." : "Now only visible to you." })
+    router.refresh()
+  }
+
   async function remove() {
     const res = await call("DELETE", `/api/v1/projects/${id}`)
     if (!res) return
@@ -75,7 +99,23 @@ export function ProjectActions({ id, name }: { id: string; name: string }) {
         <Button type="button" size="sm" variant="outline" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
           {open ? "Cancel" : "Add or replace files"}
         </Button>
-        {confirmDelete ? (
+        {canManage && organizations.length > 0 && (
+          <label className="flex items-center gap-1.5 text-xs">
+            <span className="text-muted-foreground">Visible to</span>
+            <select
+              value={organizationId ?? ""}
+              disabled={busy}
+              onChange={(e) => void move(e.target.value)}
+              className="border-line bg-surface focus-visible:ring-primary/50 h-7 rounded-md border px-1.5 text-xs focus-visible:ring-2 focus-visible:outline-none"
+            >
+              <option value="">Only me</option>
+              {organizations.map((o) => (
+                <option key={o.id} value={o.id}>Everyone in {o.name}</option>
+              ))}
+            </select>
+          </label>
+        )}
+        {!canManage ? null : confirmDelete ? (
           <>
             <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void remove()}
               className="border-severity-critical text-severity-critical hover:bg-severity-critical/10">

@@ -122,22 +122,36 @@ export function TableRows() {
   )
 }
 
-const INCIDENTS = [
+const FALLBACK_INCIDENTS = [
   { vendor: "npm", title: "View package and auth outage" },
   { vendor: "Docker", title: "Degraded performance on Docker Hub" },
 ]
 
-/** A slow vertical ticker of real, resolved incidents. */
-export function IncidentTicker() {
+/** A pass must be taller than the 240px window (rows are about 56px), or the loop would show a gap. */
+const MIN_ROWS_PER_PASS = 6
+
+/**
+ * A slow vertical ticker of recent incidents from public status pages. The list is repeated until one pass
+ * fills the window, then rendered twice so the loop is seamless: there is never an empty stretch, however
+ * few incidents there are. Repeats are hidden from assistive tech and from the reduced-motion view.
+ */
+export function IncidentTicker({ incidents }: { incidents?: { vendor: string; title: string }[] }) {
+  const real = incidents && incidents.length > 0 ? incidents : FALLBACK_INCIDENTS
+  const rows = Array.from({ length: Math.max(real.length, MIN_ROWS_PER_PASS) }, (_, i) => ({
+    ...real[i % real.length],
+    repeat: i >= real.length,
+  }))
+  const label = `Recent incidents: ${real.slice(0, 3).map((i) => `${i.vendor}, ${i.title}`).join("; ")}`
+
   return (
-    <div className="lp-ticker" role="img" aria-label="Recently resolved incidents: npm and Docker Hub outages">
-      <div className="lp-ticker__track" aria-hidden="true">
-        {[0].map((pass) => (
-          <ul key={pass} className="lp-ticker__pass">
-            {INCIDENTS.map((incident) => (
-              <li key={incident.title} className="lp-ticker__item">
-                <span className="lp-chip lp-measured">{incident.vendor}</span>
-                <span>{incident.title}</span>
+    <div className="lp-ticker" role="img" aria-label={label}>
+      <div className="lp-ticker__track" style={{ ["--lp-ticker-rows" as string]: rows.length }} aria-hidden="true">
+        {[0, 1].map((pass) => (
+          <ul key={pass} className="lp-ticker__pass" data-copy={pass === 1 ? "" : undefined}>
+            {rows.map((row, i) => (
+              <li key={i} className="lp-ticker__item" data-repeat={row.repeat ? "" : undefined}>
+                <span className="lp-chip lp-measured">{row.vendor}</span>
+                <span>{row.title}</span>
               </li>
             ))}
           </ul>
@@ -147,15 +161,47 @@ export function IncidentTicker() {
   )
 }
 
-/** The commands from the deploy docs, typed once as the tile scrolls into view. */
-export function Terminal() {
+/** The one line that keeps a project current: CI sends the lockfile to a token, nothing reads the repository. */
+export function PushLine() {
   return (
-    <pre className="lp-term" tabIndex={0} aria-label="Commands to start Peregrinet" data-reveal="type">
+    <pre className="lp-term" tabIndex={0} aria-label="A curl command that sends a lockfile from CI" data-reveal="type">
       <code>
-        <span className="lp-term__line" style={{ ["--i" as string]: 0 }}>cp .env.production.example .env</span>
-        <span className="lp-term__line" style={{ ["--i" as string]: 1 }}>chmod 600 .env</span>
-        <span className="lp-term__line" style={{ ["--i" as string]: 2 }}>docker compose -f docker-compose.prod.yml up -d --build</span>
+        <span className="lp-term__line" style={{ ["--i" as string]: 0 }}>curl -fsS -X PUT peregrinet.com/api/ingest \</span>
+        <span className="lp-term__line" style={{ ["--i" as string]: 1 }}>  -H &quot;Authorization: Bearer $TOKEN&quot; \</span>
+        <span className="lp-term__line" style={{ ["--i" as string]: 2 }}>  -F files=@package-lock.json</span>
       </code>
     </pre>
+  )
+}
+
+const TRIAGE_ROWS = [
+  { id: "GHSA-9c47-m6qq-7p4h", decision: "Snoozed 30 days", note: "Fix lands in the next release" },
+  { id: "CVE-2026-12411", decision: "Ignored", note: "Dev dependency, never shipped" },
+  { id: "GHSA-hhq3-ff78-jv3g", decision: "Acknowledged", note: "Ticket opened" },
+]
+
+/** What a triaged finding looks like: the decision, and the note that explains it. */
+export function TriageRows() {
+  return (
+    <div className="lp-mini" role="img" aria-label="Triaged findings, each with a decision and a note">
+      <table className="lp-table" aria-hidden="true">
+        <thead>
+          <tr>
+            <th scope="col">Finding</th>
+            <th scope="col">Decision</th>
+            <th scope="col">Note</th>
+          </tr>
+        </thead>
+        <tbody>
+          {TRIAGE_ROWS.map((row) => (
+            <tr key={row.id}>
+              <td className="lp-measured">{row.id}</td>
+              <td><span className="lp-chip">{row.decision}</span></td>
+              <td>{row.note}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   )
 }

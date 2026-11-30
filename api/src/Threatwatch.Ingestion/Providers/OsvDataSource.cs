@@ -15,8 +15,27 @@ namespace Threatwatch.Ingestion.Providers;
 
 public class OsvOptions
 {
-    /// <summary>Only ingest advisories modified within this many days. Older history is left in the source.</summary>
+    /// <summary>Every advisory modified within this many days is imported, whatever it affects.</summary>
     public int RetentionDays { get; set; } = 90;
+
+    /// <summary>
+    /// Also import advisories older than <see cref="RetentionDays"/> when they affect a package some project
+    /// depends on, so a project pinned to an old release is still matched against old CVEs. The database
+    /// stays bounded: it holds the recent window plus the history of tracked packages, never the whole archive.
+    /// </summary>
+    public bool FullHistory { get; set; } = true;
+
+    /// <summary>
+    /// After projects add packages that were not covered before, the history pass runs again, but no more
+    /// often than this.
+    /// </summary>
+    public int HistoryRefreshHours { get; set; } = 6;
+
+    /// <summary>
+    /// Directory for the downloaded archives (they are several hundred MB). Point it at a disk volume: the
+    /// container's /tmp is RAM-backed. Defaults to the system temp directory.
+    /// </summary>
+    public string? WorkDir { get; set; }
 
     /// <summary>
     /// GCS prefixes under gs://osv-vulnerabilities. Rust advisories are published as
@@ -67,14 +86,38 @@ public class OsvDataSource(
     public IngestionSource Source => IngestionSource.Osv;
     public TimeSpan Interval => TimeSpan.FromHours(1);
 
+    /// <summary>
+    /// Marker "{hash of tracked packages}|{completed at}" written when a history pass finished for that set
+    /// of packages. A different set triggers another pass.
+    /// </summary>
+    public const string HistorySettingKey = "osv.history.v2";
+
     public async Task<IngestionResult> SyncAsync(IServiceScope scope, CancellationToken ct)
     {
         var db = scope.ServiceProvider.GetRequiredService<ThreatwatchDbContext>();
 
         var state = await IngestionStateHelper.GetOrCreateAsync(db, Source, ct);
-        var cutoff = DateTimeOffset.UtcNow.AddDays(-Math.Max(1, options.Value.RetentionDays));
+        var now = DateTimeOffset.UtcNow;
+        var cutoff = now.AddDays(-Math.Max(1, options.Value.RetentionDays));
         var storedWatermark = state.WatermarkParsed();
-        var watermark = storedWatermark is { } stored && stored >= cutoff ? stored : cutoff;
+        var fullHistory = options.Value.FullHistory;
+
+        TrackedPackages? tracked = null;
+        var historyPass = false;
+        string? trackedHash = null;
+        if (fullHistory)
+        {
+            tracked = await TrackedPackages.LoadAsync(db, ct);
+            trackedHash = tracked.Hash;
+            var marker = await db.AppSettings.AsNoTracking().FirstOrDefaultAsync(s => s.Key == HistorySettingKey, ct);
+            historyPass = HistoryDue(marker?.ProtectedValue, trackedHash, now, options.Value.HistoryRefreshHours);
+        }
+
+        // A history pass re-reads each archive from the start; upserts are idempotent. Otherwise only
+        // what changed since the last run is read, and never further back than the retention window.
+        var watermark = historyPass
+            ? DateTimeOffset.MinValue
+            : storedWatermark is { } stored && stored >= cutoff ? stored : cutoff;
 
         using var semaphore = new SemaphoreSlim(MaxParallelEcosystems);
         var branches = options.Value.Ecosystems.Select(async ecosystem =>
@@ -82,12 +125,12 @@ public class OsvDataSource(
             await semaphore.WaitAsync(ct);
             try
             {
-                return await SyncEcosystemAsync(ecosystem, watermark, cutoff, ct);
+                return await SyncEcosystemAsync(ecosystem, watermark, cutoff, historyPass, tracked, ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 logger.LogError(ex, "OSV sync: ecosystem {Ecosystem} failed; continuing with the others.", ecosystem);
-                return new EcosystemResult(0, 0, watermark);
+                return new EcosystemResult(0, 0, watermark, Degraded: true);
             }
             finally
             {
@@ -101,13 +144,30 @@ public class OsvDataSource(
         var maxSeen = results.Select(r => r.MaxSeen).DefaultIfEmpty(watermark).Max();
 
         logger.LogInformation(
-            "OSV sync processed {Count} records, skipped {Skipped} outside the {Days}-day window or older than the watermark (watermark {Watermark}).",
-            processed, skipped, options.Value.RetentionDays, maxSeen);
+            "OSV sync processed {Count} records, skipped {Skipped} outside the retention window or older than the watermark (watermark {Watermark}).",
+            processed, skipped, maxSeen);
+
+        if (historyPass)
+        {
+            var degraded = results.Count(r => r.Degraded);
+            if (degraded > 0)
+            {
+                // Keep the watermark where it was so the next run repeats the history pass.
+                logger.LogWarning("OSV history pass incomplete ({Failed} ecosystems failed or fell back); will retry.", degraded);
+                return IngestionResult.Success(processed, state.Watermark);
+            }
+
+            await SaveHistoryMarkerAsync(db, trackedHash!, now, ct);
+            logger.LogInformation("OSV history pass complete for {Count} tracked packages.", tracked!.Count);
+            if (storedWatermark is { } prior && prior > maxSeen) maxSeen = prior;
+        }
+
         return IngestionResult.Success(processed, maxSeen.ToString("O"));
     }
 
     private async Task<EcosystemResult> SyncEcosystemAsync(
-        string ecosystem, DateTimeOffset watermark, DateTimeOffset cutoff, CancellationToken ct)
+        string ecosystem, DateTimeOffset watermark, DateTimeOffset cutoff, bool historyPass,
+        TrackedPackages? tracked, CancellationToken ct)
     {
         // Each parallel branch resolves its own scoped services; the incoming scope
         // (and its DbContext) is not safe to share across worker threads.
@@ -122,7 +182,7 @@ public class OsvDataSource(
         {
             try
             {
-                return await ProcessAllZipAsync(ecosystem, zipPath, watermark, cutoff, upserter, ct);
+                return await ProcessAllZipAsync(ecosystem, zipPath, watermark, cutoff, historyPass ? tracked : null, upserter, ct);
             }
             catch (InvalidDataException ex)
             {
@@ -136,13 +196,17 @@ public class OsvDataSource(
 
         logger.LogWarning(
             "OSV sync: {Ecosystem}/all.zip unavailable; falling back to object listing.", ecosystem);
-        return await SyncEcosystemByListingAsync(ecosystem, watermark, cutoff, upserter, ct);
+        // Listing downloads one object per record, which is only sensible for the recent window. A history
+        // pass cannot be completed this way, so mark the result degraded and let the next run retry it.
+        var listed = await SyncEcosystemByListingAsync(
+            ecosystem, historyPass ? cutoff : watermark, cutoff, upserter, ct);
+        return listed with { Degraded = historyPass };
     }
 
-    /// <summary>Stream the archive to a temp file; ZipArchive requires a seekable stream.</summary>
+    /// <summary>Stream the archive to a work file; ZipArchive requires a seekable stream.</summary>
     private async Task<string?> DownloadAllZipAsync(string ecosystem, CancellationToken ct)
     {
-        var tempPath = Path.GetTempFileName();
+        var tempPath = NewWorkFilePath();
         try
         {
             using var response = await httpClient.GetAsync(
@@ -150,17 +214,29 @@ public class OsvDataSource(
                 HttpCompletionOption.ResponseHeadersRead, ct);
             if (response.StatusCode == HttpStatusCode.NotFound)
             {
-                TryDeleteTempFile(tempPath);
                 return null;
             }
 
             response.EnsureSuccessStatusCode();
+            if (!HasRoomFor(tempPath, response.Content.Headers.ContentLength))
+            {
+                logger.LogWarning(
+                    "OSV sync: not enough free disk space in {Dir} for {Ecosystem}/all.zip ({Bytes} bytes); skipping it this run.",
+                    Path.GetDirectoryName(tempPath), ecosystem, response.Content.Headers.ContentLength);
+                TryDeleteTempFile(tempPath);
+                throw new InsufficientDiskSpaceException();
+            }
+
             await using (var file = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
             {
                 await response.Content.CopyToAsync(file, ct);
             }
 
             return tempPath;
+        }
+        catch (InsufficientDiskSpaceException)
+        {
+            throw;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -170,8 +246,42 @@ public class OsvDataSource(
         }
     }
 
+    private string NewWorkFilePath()
+    {
+        var dir = string.IsNullOrWhiteSpace(options.Value.WorkDir) ? Path.GetTempPath() : options.Value.WorkDir;
+        Directory.CreateDirectory(dir);
+        // Archives left behind by a crashed run would otherwise fill the volume.
+        foreach (var stale in Directory.EnumerateFiles(dir, "osv-*.zip"))
+        {
+            try
+            {
+                if (File.GetLastWriteTimeUtc(stale) < DateTime.UtcNow.AddHours(-3)) File.Delete(stale);
+            }
+            catch (IOException)
+            {
+            }
+        }
+
+        return Path.Combine(dir, $"osv-{Guid.NewGuid():N}.zip");
+    }
+
+    /// <summary>The archive is stored once on disk and read once, so require twice its size to be free.</summary>
+    private static bool HasRoomFor(string path, long? length)
+    {
+        if (length is not { } size) return true;
+        try
+        {
+            var root = Path.GetPathRoot(Path.GetFullPath(path));
+            return root is null || new DriveInfo(root).AvailableFreeSpace > size * 2;
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
     private async Task<EcosystemResult> ProcessAllZipAsync(
-        string ecosystem, string zipPath, DateTimeOffset watermark, DateTimeOffset cutoff,
+        string ecosystem, string zipPath, DateTimeOffset watermark, DateTimeOffset cutoff, TrackedPackages? tracked,
         VulnerabilityUpserter upserter, CancellationToken ct)
     {
         var processed = 0;
@@ -210,7 +320,7 @@ public class OsvDataSource(
                     continue;
                 }
 
-                if (!IsWithinRetention(record, cutoff))
+                if (!ShouldImport(record, cutoff, tracked))
                 {
                     skipped++;
                     continue;
@@ -265,7 +375,7 @@ public class OsvDataSource(
                     continue;
                 }
 
-                if (!IsWithinRetention(record, cutoff))
+                if (!ShouldImport(record, cutoff, tracked: null))
                 {
                     skipped++;
                     continue;
@@ -287,10 +397,40 @@ public class OsvDataSource(
         return new EcosystemResult(processed, skipped, maxSeen);
     }
 
-    private static bool IsWithinRetention(OsvRecord record, DateTimeOffset cutoff)
+    /// <summary>Recent records always; older ones only when they affect a package a project depends on.</summary>
+    public static bool ShouldImport(OsvRecord record, DateTimeOffset cutoff, TrackedPackages? tracked)
     {
         var activity = record.ModifiedParsed ?? record.PublishedParsed;
-        return activity is not null && activity >= cutoff;
+        if (activity is not null && activity >= cutoff) return true;
+        return tracked is not null && tracked.AffectedBy(record);
+    }
+
+    public static bool HistoryDue(string? marker, string trackedHash, DateTimeOffset now, int refreshHours)
+    {
+        if (string.IsNullOrEmpty(marker)) return true;
+        var parts = marker.Split('|', 2);
+        if (parts[0] == trackedHash) return false;
+        // The set of tracked packages changed (new project or new dependencies): catch up, but not on every hourly run.
+        return parts.Length != 2
+            || !DateTimeOffset.TryParse(parts[1], null, System.Globalization.DateTimeStyles.RoundtripKind, out var at)
+            || now - at >= TimeSpan.FromHours(Math.Max(0, refreshHours));
+    }
+
+    private static async Task SaveHistoryMarkerAsync(ThreatwatchDbContext db, string hash, DateTimeOffset now, CancellationToken ct)
+    {
+        var value = $"{hash}|{now:O}";
+        var row = await db.AppSettings.FirstOrDefaultAsync(s => s.Key == HistorySettingKey, ct);
+        if (row is null)
+        {
+            db.AppSettings.Add(new Core.Entities.AppSetting { Key = HistorySettingKey, ProtectedValue = value, UpdatedAt = now });
+        }
+        else
+        {
+            row.ProtectedValue = value;
+            row.UpdatedAt = now;
+        }
+
+        await db.SaveChangesAsync(ct);
     }
 
     private static void TryDeleteTempFile(string path)
@@ -356,8 +496,11 @@ public class OsvDataSource(
         return result;
     }
 
-    private readonly record struct EcosystemResult(int Processed, int Skipped, DateTimeOffset MaxSeen);
+    private readonly record struct EcosystemResult(int Processed, int Skipped, DateTimeOffset MaxSeen, bool Degraded = false);
 }
+
+internal sealed class InsufficientDiskSpaceException()
+    : IOException("Not enough free disk space for the OSV archive.");
 
 public sealed class GcsListing
 {
@@ -393,4 +536,43 @@ public static class IngestionStateHelper
 
         return state;
     }
+}
+
+/// <summary>The (ecosystem, normalized name) pairs that at least one project depends on.</summary>
+public sealed class TrackedPackages
+{
+    private readonly HashSet<(Ecosystem, string)> _set;
+
+    private TrackedPackages(HashSet<(Ecosystem, string)> set, string hash)
+    {
+        _set = set;
+        Hash = hash;
+    }
+
+    public int Count => _set.Count;
+
+    /// <summary>Stable fingerprint of the set, so a change in tracked packages can be detected.</summary>
+    public string Hash { get; }
+
+    public static async Task<TrackedPackages> LoadAsync(ThreatwatchDbContext db, CancellationToken ct)
+    {
+        var rows = await db.ProjectDependencies.AsNoTracking()
+            .Select(d => new { d.Ecosystem, d.Name }).Distinct().ToListAsync(ct);
+        return From(rows.Select(r => (r.Ecosystem, r.Name)));
+    }
+
+    public static TrackedPackages From(IEnumerable<(Ecosystem Ecosystem, string Name)> packages)
+    {
+        var set = packages.ToHashSet();
+        var lines = set.Select(p => $"{(int)p.Item1}:{p.Item2}").OrderBy(l => l, StringComparer.Ordinal);
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(string.Join('\n', lines))));
+        return new TrackedPackages(set, hash);
+    }
+
+    public bool AffectedBy(OsvRecord record) =>
+        record.Affected?.Any(a =>
+            !string.IsNullOrWhiteSpace(a.Package?.Name)
+            && _set.Contains((Normalization.PackageNameNormalizer.MapEcosystem(a.Package.Ecosystem),
+                Normalization.PackageNameNormalizer.Normalize(a.Package.Name)))) == true;
 }
