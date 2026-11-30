@@ -224,11 +224,22 @@ public class Project
 {
     public Guid Id { get; set; }
     public Guid UserId { get; set; }
+
+    /// <summary>When set, every member of the organisation can see and triage the project.</summary>
+    public Guid? OrganizationId { get; set; }
     public required string Name { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
 
+    /// <summary>Last time dependencies arrived through a project token (CI push) rather than a manual upload.</summary>
+    public DateTimeOffset? LastPushedAt { get; set; }
+
+    /// <summary>Free-text label the pusher supplied, such as a branch or CI system.</summary>
+    public string? LastPushSource { get; set; }
+
     public UserAccount User { get; set; } = null!;
+    public Organization? Organization { get; set; }
+    public ICollection<ProjectToken> Tokens { get; set; } = new List<ProjectToken>();
     public ICollection<ProjectDependency> Dependencies { get; set; } = new List<ProjectDependency>();
 }
 
@@ -241,6 +252,11 @@ public class FindingTriage
     public TriageStatus Status { get; set; }
     public DateTimeOffset? SnoozedUntil { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
+
+    /// <summary>Why the decision was made, shown to teammates.</summary>
+    public string? Note { get; set; }
+    public Guid? DecidedByUserId { get; set; }
+    public string? DecidedByName { get; set; }
 
     public Project Project { get; set; } = null!;
     public Vulnerability Vulnerability { get; set; } = null!;
@@ -261,4 +277,63 @@ public class ProjectDependency
     public bool IsDirect { get; set; }
 
     public Project Project { get; set; } = null!;
+}
+
+/// <summary>
+/// A secret that lets a CI job or script push dependency files to one project, and nothing else.
+/// Only the SHA-256 hash is stored; the plain token is shown once, when it is created.
+/// </summary>
+public class ProjectToken
+{
+    public Guid Id { get; set; }
+    public Guid ProjectId { get; set; }
+    public required string Name { get; set; }
+
+    /// <summary>First characters of the token, so people can tell tokens apart in the UI.</summary>
+    public required string Prefix { get; set; }
+    public required string TokenHash { get; set; }
+    public Guid CreatedByUserId { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset? LastUsedAt { get; set; }
+    public DateTimeOffset? RevokedAt { get; set; }
+
+    public Project Project { get; set; } = null!;
+}
+
+/// <summary>A team: projects can belong to one, and all members share them.</summary>
+public class Organization
+{
+    public Guid Id { get; set; }
+    public required string Name { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public ICollection<OrganizationMember> Members { get; set; } = new List<OrganizationMember>();
+}
+
+public class OrganizationMember
+{
+    public Guid Id { get; set; }
+    public Guid OrganizationId { get; set; }
+    public Guid UserId { get; set; }
+    public OrganizationRole Role { get; set; }
+    public DateTimeOffset JoinedAt { get; set; }
+
+    public Organization Organization { get; set; } = null!;
+    public UserAccount User { get; set; } = null!;
+}
+
+/// <summary>An open invitation. The link carries a random secret; only its hash is stored.</summary>
+public class OrganizationInvite
+{
+    public Guid Id { get; set; }
+    public Guid OrganizationId { get; set; }
+    public required string Email { get; set; }
+    public OrganizationRole Role { get; set; }
+    public required string TokenHash { get; set; }
+    public Guid InvitedByUserId { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset ExpiresAt { get; set; }
+    public DateTimeOffset? AcceptedAt { get; set; }
+
+    public Organization Organization { get; set; } = null!;
 }

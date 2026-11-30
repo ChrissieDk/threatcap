@@ -8,6 +8,8 @@ import {
   Rss,
   Settings,
   ShieldAlert,
+  UserRound,
+  Users,
   Zap,
 } from "lucide-react"
 import { LogoMark } from "@/components/brand/logo-mark"
@@ -33,9 +35,11 @@ export const NAV_SECTIONS: Array<{ label: string; items: NavItem[] }> = [
     label: "Personal",
     items: [
       { href: "/projects", label: "Projects", icon: FolderGit2 },
+      { href: "/organizations", label: "Organisations", icon: Users },
       { href: "/following", label: "Following", icon: Rss },
       { href: "/technologies", label: "Technologies", icon: Boxes },
       { href: "/preferences", label: "Preferences", icon: Settings },
+      { href: "/account", label: "Account", icon: UserRound },
     ],
   },
 ]

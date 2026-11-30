@@ -24,7 +24,10 @@ public record ProjectFindingDto(
     bool IsDev,
     string? FixedIn,
     TriageStatus? Triage = null,
-    DateTimeOffset? SnoozedUntil = null);
+    DateTimeOffset? SnoozedUntil = null,
+    string? TriageNote = null,
+    string? TriageBy = null,
+    DateTimeOffset? TriageAt = null);
 
 public record ProjectDependencyDto(
     Ecosystem Ecosystem, string Name, string? Version, VersionKind VersionKind, bool IsDirect, bool IsDev);
@@ -39,7 +42,12 @@ public record ProjectSummaryDto(
     int CriticalHighCount,
     int KnownExploitedCount,
     IReadOnlyList<string> SourceFiles,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    Guid? OrganizationId = null,
+    string? OrganizationName = null,
+    DateTimeOffset? LastPushedAt = null,
+    string? LastPushSource = null,
+    bool CanManage = true);
 
 public record ProjectDetailDto(
     ProjectSummaryDto Summary,
@@ -58,6 +66,17 @@ public record ProjectOverviewDto(
 
 public record ProjectUploadResultDto(Guid Id, int DependencyCount, IReadOnlyList<string> Warnings);
 
+/// <summary>What a CI job gets back from a push: enough to print a one-line verdict and decide whether to fail.</summary>
+public record ProjectPushResultDto(
+    Guid Id,
+    string Name,
+    int DependencyCount,
+    int FindingCount,
+    int CriticalCount,
+    int HighCount,
+    int KnownExploitedCount,
+    IReadOnlyList<string> Warnings);
+
 /// <summary>A project dependency flattened for matching (used by alerts too).</summary>
 public record ProjectDep(
     Guid ProjectId,
@@ -73,6 +92,7 @@ public record ProjectDep(
 public class ProjectService(ThreatwatchDbContext db)
 {
     public const int MaxProjectsPerUser = 20;
+    public const int MaxProjectsPerOrganization = 50;
     public const int MaxFilesPerUpload = 10;
     public const int MaxFileBytes = 5_000_000;
     public const int MaxTotalBytes = 8_000_000;
@@ -81,34 +101,39 @@ public class ProjectService(ThreatwatchDbContext db)
 
     public async Task<IReadOnlyList<ProjectSummaryDto>> ListAsync(Guid userId, CancellationToken ct)
     {
-        var projects = await db.Projects.AsNoTracking()
-            .Where(p => p.UserId == userId)
+        var projects = await ProjectAccess.VisibleTo(db, userId).AsNoTracking()
+            .Include(p => p.Organization)
             .OrderByDescending(p => p.UpdatedAt)
             .ToListAsync(ct);
-        var deps = await LoadMergedAsync(db, [userId], ct);
-        var triaged = await TriageService.ActiveAsync(db, [userId], ct);
+        var ids = projects.Select(p => p.Id).ToList();
+        var deps = await LoadMergedForProjectsAsync(db, ids, ct);
+        var triaged = await TriageService.ActiveForProjectsAsync(db, ids, ct);
         var findings = (await ComputeFindingsAsync(db, deps.Values.SelectMany(d => d).ToList(), ct))
             .Where(f => !triaged.ContainsKey((f.ProjectId, f.Finding.VulnerabilityId)))
             .ToList();
-        var files = await SourceFilesAsync(projects.Select(p => p.Id).ToList(), ct);
+        var files = await SourceFilesAsync(ids, ct);
 
-        return projects.Select(p =>
+        var result = new List<ProjectSummaryDto>();
+        foreach (var p in projects)
         {
-            var projectDeps = deps.TryGetValue(userId, out var all) ? all.Where(d => d.ProjectId == p.Id).ToList() : [];
-            return Summarize(p, projectDeps, findings.Where(f => f.ProjectId == p.Id).Select(f => f.Finding).ToList(), files.GetValueOrDefault(p.Id) ?? []);
-        }).ToList();
+            var summary = Summarize(p, deps.GetValueOrDefault(p.Id) ?? [], findings.Where(f => f.ProjectId == p.Id).Select(f => f.Finding).ToList(), files.GetValueOrDefault(p.Id) ?? []);
+            result.Add(summary with { CanManage = await ProjectAccess.CanManageAsync(db, userId, p, ct) });
+        }
+
+        return result;
     }
 
     /// <summary>Cross-project rollup for the Overview and Act now pages.</summary>
     public async Task<ProjectOverviewDto> OverviewAsync(Guid userId, int top, CancellationToken ct)
     {
-        var projectCount = await db.Projects.CountAsync(p => p.UserId == userId, ct);
+        var projectIds = await ProjectAccess.VisibleTo(db, userId).Select(p => p.Id).ToListAsync(ct);
+        var projectCount = projectIds.Count;
         if (projectCount == 0) return new ProjectOverviewDto(0, 0, 0, 0, 0, []);
 
-        var deps = (await LoadMergedAsync(db, [userId], ct)).GetValueOrDefault(userId) ?? [];
+        var deps = (await LoadMergedForProjectsAsync(db, projectIds, ct)).Values.SelectMany(d => d).ToList();
         var names = deps.GroupBy(d => d.ProjectId).ToDictionary(g => g.Key, g => g.First().ProjectName);
         // One entry per vulnerability per project, however many packages or versions it hits.
-        var triaged = await TriageService.ActiveAsync(db, [userId], ct);
+        var triaged = await TriageService.ActiveForProjectsAsync(db, projectIds, ct);
         var findings = (await ComputeFindingsAsync(db, deps, ct))
             .Where(f => !triaged.ContainsKey((f.ProjectId, f.Finding.VulnerabilityId)))
             .GroupBy(f => (f.ProjectId, f.Finding.VulnerabilityId))
@@ -134,14 +159,16 @@ public class ProjectService(ThreatwatchDbContext db)
 
     public async Task<ProjectDetailDto?> GetAsync(Guid userId, Guid projectId, CancellationToken ct)
     {
-        var project = await db.Projects.AsNoTracking().FirstOrDefaultAsync(p => p.Id == projectId && p.UserId == userId, ct);
+        var project = await ProjectAccess.VisibleTo(db, userId).AsNoTracking()
+            .Include(p => p.Organization)
+            .FirstOrDefaultAsync(p => p.Id == projectId, ct);
         if (project is null) return null;
 
-        var deps = (await LoadMergedAsync(db, [userId], ct)).GetValueOrDefault(userId)?.Where(d => d.ProjectId == projectId).ToList() ?? [];
-        var triaged = await TriageService.ActiveAsync(db, [userId], ct);
+        var deps = (await LoadMergedForProjectsAsync(db, [projectId], ct)).GetValueOrDefault(projectId) ?? [];
+        var triaged = await TriageService.ActiveForProjectsAsync(db, [projectId], ct);
         var findings = (await ComputeFindingsAsync(db, deps, ct))
             .Select(f => triaged.TryGetValue((projectId, f.Finding.VulnerabilityId), out var t)
-                ? f.Finding with { Triage = t.Status, SnoozedUntil = t.SnoozedUntil }
+                ? f.Finding with { Triage = t.Status, SnoozedUntil = t.SnoozedUntil, TriageNote = t.Note, TriageBy = t.DecidedByName, TriageAt = t.UpdatedAt }
                 : f.Finding)
             .OrderByDescending(f => f.IsKnownExploited)
             .ThenByDescending(f => f.PriorityScore ?? 0)
@@ -155,24 +182,47 @@ public class ProjectService(ThreatwatchDbContext db)
             .Select(d => new ProjectDependencyDto(d.Ecosystem, d.DisplayName, d.Version, d.VersionKind, d.IsDirect, d.IsDev))
             .ToList();
         // Open findings drive the counts; triaged ones are still listed so they can be reopened.
-        return new ProjectDetailDto(Summarize(project, deps, findings.Where(f => f.Triage is null).ToList(), files), findings, listed);
+        var summary = Summarize(project, deps, findings.Where(f => f.Triage is null).ToList(), files)
+            with { CanManage = await ProjectAccess.CanManageAsync(db, userId, project, ct) };
+        return new ProjectDetailDto(summary, findings, listed);
     }
 
+    /// <summary>
+    /// Creates a project. With <paramref name="allowEmpty"/> and no files it starts empty, ready for a CI job to fill through a project token.
+    /// Pass an organisation id to share it with a team; the caller must be a member.
+    /// </summary>
     public async Task<(ProjectUploadResultDto? Result, string? Error)> CreateAsync(
-        Guid userId, string? name, IReadOnlyList<ProjectFileInput>? files, CancellationToken ct)
+        Guid userId, string? name, IReadOnlyList<ProjectFileInput>? files, CancellationToken ct,
+        Guid? organizationId = null, bool allowEmpty = false)
     {
         var trimmed = name?.Trim() ?? "";
         if (trimmed.Length is 0 or > 80) return (null, "Project name is required (at most 80 characters).");
-        if (await db.Projects.CountAsync(p => p.UserId == userId, ct) >= MaxProjectsPerUser)
+
+        if (organizationId is { } orgId)
         {
-            return (null, $"You can have at most {MaxProjectsPerUser} projects.");
+            if (!await db.OrganizationMembers.AnyAsync(m => m.OrganizationId == orgId && m.UserId == userId, ct))
+            {
+                return (null, "You are not a member of that organisation.");
+            }
+
+            if (await db.Projects.CountAsync(p => p.OrganizationId == orgId, ct) >= MaxProjectsPerOrganization)
+            {
+                return (null, $"An organisation can have at most {MaxProjectsPerOrganization} projects.");
+            }
+        }
+        else if (await db.Projects.CountAsync(p => p.UserId == userId && p.OrganizationId == null, ct) >= MaxProjectsPerUser)
+        {
+            return (null, $"You can have at most {MaxProjectsPerUser} personal projects.");
         }
 
-        var (parsed, warnings, error) = ParseUpload(files);
+        var empty = allowEmpty && (files is null || files.Count == 0);
+        var (parsed, warnings, error) = empty
+            ? ([], [], null)
+            : ParseUpload(files);
         if (error is not null) return (null, error);
 
         var now = DateTimeOffset.UtcNow;
-        var project = new Project { Id = Guid.NewGuid(), UserId = userId, Name = trimmed, CreatedAt = now, UpdatedAt = now };
+        var project = new Project { Id = Guid.NewGuid(), UserId = userId, OrganizationId = organizationId, Name = trimmed, CreatedAt = now, UpdatedAt = now };
         db.Projects.Add(project);
         db.ProjectDependencies.AddRange(parsed.Select(p => ToEntity(project.Id, p.File, p.Dep)));
         await db.SaveChangesAsync(ct);
@@ -185,62 +235,162 @@ public class ProjectService(ThreatwatchDbContext db)
     public async Task<(ProjectUploadResultDto? Result, string? Error, bool Found)> UpdateFilesAsync(
         Guid userId, Guid projectId, IReadOnlyList<ProjectFileInput>? files, CancellationToken ct)
     {
-        var project = await db.Projects.FirstOrDefaultAsync(p => p.Id == projectId && p.UserId == userId, ct);
+        var project = await ProjectAccess.VisibleTo(db, userId).FirstOrDefaultAsync(p => p.Id == projectId, ct);
         if (project is null) return (null, null, false);
 
+        var (result, error) = await ApplyFilesAsync(project, files, replaceAll: false, source: null, ct);
+        return (result, error, true);
+    }
+
+    /// <summary>
+    /// Applies a push authenticated by a project token. By default the pushed files become the whole
+    /// project, so a lockfile deleted in the repository also disappears here.
+    /// </summary>
+    public async Task<(ProjectPushResultDto? Result, string? Error)> PushAsync(
+        Project project, IReadOnlyList<ProjectFileInput>? files, bool replaceAll, string? source, CancellationToken ct)
+    {
+        var tracked = await db.Projects.FirstAsync(p => p.Id == project.Id, ct);
+        var (upload, error) = await ApplyFilesAsync(tracked, files, replaceAll, source, ct);
+        if (error is not null || upload is null) return (null, error);
+
+        var deps = (await LoadMergedForProjectsAsync(db, [tracked.Id], ct)).GetValueOrDefault(tracked.Id) ?? [];
+        var triaged = await TriageService.ActiveForProjectsAsync(db, [tracked.Id], ct);
+        var open = (await ComputeFindingsAsync(db, deps, ct))
+            .Where(f => !triaged.ContainsKey((tracked.Id, f.Finding.VulnerabilityId)))
+            .Select(f => f.Finding)
+            .GroupBy(f => f.VulnerabilityId)
+            .Select(g => g.First())
+            .ToList();
+        return (new ProjectPushResultDto(
+            tracked.Id, tracked.Name, upload.DependencyCount, open.Count,
+            open.Count(f => f.Severity == Severity.Critical), open.Count(f => f.Severity == Severity.High),
+            open.Count(f => f.IsKnownExploited), upload.Warnings), null);
+    }
+
+    private async Task<(ProjectUploadResultDto? Result, string? Error)> ApplyFilesAsync(
+        Project project, IReadOnlyList<ProjectFileInput>? files, bool replaceAll, string? source, CancellationToken ct)
+    {
         var (parsed, warnings, error) = ParseUpload(files);
-        if (error is not null) return (null, error, true);
+        if (error is not null) return (null, error);
 
         var uploadedNames = (files ?? []).Select(f => FileLabel(f.Name)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var existing = (await db.ProjectDependencies.Where(d => d.ProjectId == projectId).ToListAsync(ct))
-            .Where(d => uploadedNames.Contains(d.SourceFile, StringComparer.OrdinalIgnoreCase))
+        var existing = (await db.ProjectDependencies.Where(d => d.ProjectId == project.Id).ToListAsync(ct))
+            .Where(d => replaceAll || uploadedNames.Contains(d.SourceFile, StringComparer.OrdinalIgnoreCase))
             .ToList();
         db.ProjectDependencies.RemoveRange(existing);
 
-        var total = await db.ProjectDependencies.CountAsync(d => d.ProjectId == projectId, ct) - existing.Count + parsed.Count;
-        if (total > MaxRawDependencies) return (null, $"A project can have at most {MaxRawDependencies} dependency entries.", true);
+        var total = await db.ProjectDependencies.CountAsync(d => d.ProjectId == project.Id, ct) - existing.Count + parsed.Count;
+        if (total > MaxRawDependencies) return (null, $"A project can have at most {MaxRawDependencies} dependency entries.");
 
-        db.ProjectDependencies.AddRange(parsed.Select(p => ToEntity(projectId, p.File, p.Dep)));
-        project.UpdatedAt = DateTimeOffset.UtcNow;
+        db.ProjectDependencies.AddRange(parsed.Select(p => ToEntity(project.Id, p.File, p.Dep)));
+        var now = DateTimeOffset.UtcNow;
+        project.UpdatedAt = now;
+        if (source is not null)
+        {
+            project.LastPushedAt = now;
+            project.LastPushSource = Truncate(source.Trim(), 100);
+        }
+
         await db.SaveChangesAsync(ct);
 
-        var count = (await LoadMergedAsync(db, [userId], ct)).GetValueOrDefault(userId)?.Count(d => d.ProjectId == projectId) ?? 0;
-        return (new ProjectUploadResultDto(projectId, count, warnings), null, true);
+        var count = (await LoadMergedForProjectsAsync(db, [project.Id], ct)).GetValueOrDefault(project.Id)?.Count ?? 0;
+        return (new ProjectUploadResultDto(project.Id, count, warnings), null);
     }
 
     public async Task<bool> DeleteAsync(Guid userId, Guid projectId, CancellationToken ct)
     {
-        var project = await db.Projects.FirstOrDefaultAsync(p => p.Id == projectId && p.UserId == userId, ct);
-        if (project is null) return false;
+        var project = await ProjectAccess.VisibleTo(db, userId).FirstOrDefaultAsync(p => p.Id == projectId, ct);
+        if (project is null || !await ProjectAccess.CanManageAsync(db, userId, project, ct)) return false;
         db.Projects.Remove(project);
         await db.SaveChangesAsync(ct);
         return true;
     }
 
+    /// <summary>Moves a project into an organisation the caller belongs to, or back to personal when null.</summary>
+    public async Task<(string? Error, bool Found)> MoveAsync(Guid userId, Guid projectId, Guid? organizationId, CancellationToken ct)
+    {
+        var project = await ProjectAccess.VisibleTo(db, userId).FirstOrDefaultAsync(p => p.Id == projectId, ct);
+        if (project is null) return (null, false);
+        if (!await ProjectAccess.CanManageAsync(db, userId, project, ct)) return (null, false);
+        // Only the creator can pull a project out of a team into their own space.
+        if (organizationId is null && project.UserId != userId) return ("Only the person who created a project can make it personal.", true);
+        if (organizationId is { } orgId)
+        {
+            if (!await db.OrganizationMembers.AnyAsync(m => m.OrganizationId == orgId && m.UserId == userId, ct))
+            {
+                return ("You are not a member of that organisation.", true);
+            }
+
+            if (project.OrganizationId != orgId
+                && await db.Projects.CountAsync(p => p.OrganizationId == orgId, ct) >= MaxProjectsPerOrganization)
+            {
+                return ($"An organisation can have at most {MaxProjectsPerOrganization} projects.", true);
+            }
+        }
+
+        project.OrganizationId = organizationId;
+        project.UpdatedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(ct);
+        return (null, true);
+    }
+
     // ---------------------------------------------------------------- shared helpers
 
-    /// <summary>Every project dependency of the given users, merged across each project's files.</summary>
+    /// <summary>
+    /// Every project dependency visible to each of the given users, merged across each project's files.
+    /// A team project appears under every member, so alerts reach the whole team.
+    /// </summary>
     public static async Task<Dictionary<Guid, List<ProjectDep>>> LoadMergedAsync(
         ThreatwatchDbContext db, IReadOnlyCollection<Guid> userIds, CancellationToken ct)
     {
-        var rows = await db.ProjectDependencies.AsNoTracking()
-            .Where(d => userIds.Contains(d.Project.UserId))
-            .Select(d => new
-            {
-                d.ProjectId, ProjectName = d.Project.Name, d.Project.UserId,
-                d.Ecosystem, d.Name, d.DisplayName, d.Version, d.VersionKind, d.IsDev, d.IsDirect,
-            })
+        var projectIds = await db.Projects.AsNoTracking()
+            .Where(p => userIds.Contains(p.UserId)
+                || (p.OrganizationId != null
+                    && db.OrganizationMembers.Any(m => m.OrganizationId == p.OrganizationId && userIds.Contains(m.UserId))))
+            .Select(p => p.Id)
             .ToListAsync(ct);
+        var byProject = await LoadMergedForProjectsAsync(db, projectIds, ct);
+        var audience = await ProjectAccess.AudienceAsync(db, byProject.Keys.ToList(), ct);
+
+        var result = new Dictionary<Guid, List<ProjectDep>>();
+        foreach (var (projectId, deps) in byProject)
+        {
+            foreach (var user in audience[projectId].Where(userIds.Contains))
+            {
+                if (!result.TryGetValue(user, out var list)) result[user] = list = [];
+                list.AddRange(deps);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>Merged dependencies keyed by project id.</summary>
+    public static async Task<Dictionary<Guid, List<ProjectDep>>> LoadMergedForProjectsAsync(
+        ThreatwatchDbContext db, IReadOnlyCollection<Guid> projectIds, CancellationToken ct)
+    {
+        var rows = new List<(Guid ProjectId, string ProjectName, ParsedDependency Dep)>();
+        foreach (var chunk in projectIds.Chunk(QueryChunk))
+        {
+            var part = await db.ProjectDependencies.AsNoTracking()
+                .Where(d => chunk.Contains(d.ProjectId))
+                .Select(d => new
+                {
+                    d.ProjectId, ProjectName = d.Project.Name,
+                    d.Ecosystem, d.Name, d.DisplayName, d.Version, d.VersionKind, d.IsDev, d.IsDirect,
+                })
+                .ToListAsync(ct);
+            rows.AddRange(part.Select(r => (r.ProjectId, r.ProjectName,
+                new ParsedDependency(r.Ecosystem, r.Name, r.DisplayName, r.Version, r.VersionKind, r.IsDev, r.IsDirect))));
+        }
 
         var result = new Dictionary<Guid, List<ProjectDep>>();
         foreach (var project in rows.GroupBy(r => r.ProjectId))
         {
-            var first = project.First();
-            var parsed = project.Select(r => new ParsedDependency(r.Ecosystem, r.Name, r.DisplayName, r.Version, r.VersionKind, r.IsDev, r.IsDirect));
-            var merged = DependencyMerger.Merge(parsed)
-                .Select(m => new ProjectDep(first.ProjectId, first.ProjectName, m.Ecosystem, m.Name, m.DisplayName, m.Version, m.Kind, m.IsDirect, m.IsDev));
-            if (!result.TryGetValue(first.UserId, out var list)) result[first.UserId] = list = [];
-            list.AddRange(merged);
+            var name = project.First().ProjectName;
+            result[project.Key] = DependencyMerger.Merge(project.Select(r => r.Dep))
+                .Select(m => new ProjectDep(project.Key, name, m.Ecosystem, m.Name, m.DisplayName, m.Version, m.Kind, m.IsDirect, m.IsDev))
+                .ToList();
         }
 
         return result;
@@ -296,7 +446,7 @@ public class ProjectService(ThreatwatchDbContext db)
             findings.Select(f => f.VulnerabilityId).Distinct().Count(),
             findings.Where(f => f.Severity >= Severity.High).Select(f => f.VulnerabilityId).Distinct().Count(),
             findings.Where(f => f.IsKnownExploited).Select(f => f.VulnerabilityId).Distinct().Count(),
-            files, p.UpdatedAt);
+            files, p.UpdatedAt, p.OrganizationId, p.Organization?.Name, p.LastPushedAt, p.LastPushSource);
 
     private async Task<Dictionary<Guid, IReadOnlyList<string>>> SourceFilesAsync(IReadOnlyCollection<Guid> projectIds, CancellationToken ct) =>
         (await db.ProjectDependencies.AsNoTracking()

@@ -30,11 +30,13 @@ No paid services are required. Everything runs on PostgreSQL, a .NET API and a N
 - **Technology catalog and following.** Follow specific technologies or whole ecosystems; every feed (Act now, incidents, notifications, alerts) is scoped to what you follow.
 - **Vendor incidents.** Outages and security incidents from public status pages (GitHub, npm, PyPI, Cloudflare, Docker), filtered to what you follow.
 - **Projects.** Drop in `package.json`, lockfiles, `.csproj`, `go.mod`, SBOMs and more (or paste them) and see which advisories hit the exact versions you run, with the version to upgrade to. Backend and frontend projects are supported.
-- **Triage.** Mark a finding in a project as acknowledged, snoozed (7, 30 or 90 days) or ignored. Triaged findings drop out of the project counts, Act now, the notification bell and outbound alerts, stay listed under a "Triaged" section, and can be reopened. A snooze reopens itself when it expires. Findings export to CSV.
+- **Always-current projects, without repository access.** A per-project token lets your CI push the lockfile (one `curl`, ready-made GitHub Actions and GitLab CI examples), so the dependency list updates itself and nothing needs read access to your code. See [Keeping projects up to date](#keeping-projects-up-to-date).
+- **Organisations.** Share projects with a team: members see the same findings and triage decisions, and are alerted according to their own preferences. Admins invite by email and manage tokens.
+- **Triage.** Mark a finding in a project as acknowledged, snoozed (7, 30 or 90 days) or ignored, with an optional note. Triaged findings drop out of the project counts, Act now, the notification bell and outbound alerts, stay listed under a "Triaged" section with who decided and why, and can be reopened. A snooze reopens itself when it expires. Findings export to CSV.
 - **Outbound alerts.** Web Push, ntfy (phone), email and webhooks, with a guided one-click setup, idempotent delivery, batching or daily digests, and SSRF protection.
 - **In-app notification bell.** A short, ranked list of what needs attention, shown with the reason it matters, that never nags twice about the same thing.
-- **Accounts.** Email-and-password accounts with lockout, email verification and HttpOnly sessions.
-- **Self-managing data.** Scheduled retention keeps the database bounded; one-time repairs fix historical data.
+- **Accounts.** Email-and-password accounts with lockout, email verification, password reset, optional sign-in with GitHub, account deletion and HttpOnly sessions.
+- **History for what you run.** Advisories from the last 90 days are always imported. Older ones are imported for every package a project depends on, so a project pinned to an old release is still matched against old CVEs, without storing the whole archive. Adding a project with new packages triggers a catch-up.
 
 ## How it works
 
@@ -124,11 +126,20 @@ The browser only ever talks to the Next.js server on its own origin. That server
 | `Auth__ApiKey` | api | Required. Bearer token for every `/api/v1` route. Locally this lives in `api/src/Threatwatch.Api/appsettings.Development.local.json` (gitignored). At least 16 characters. |
 | `Ingestion__AutoStart` | api | Optional (default `true`). Start syncing feeds on boot. Set `false` to stay idle until a signed-in user triggers a sync. |
 | `Ingestion__PollSeconds` | api | Optional (default `30`). How often the worker checks for due providers. |
+| `Osv__FullHistory` | api | Optional (default `true`). Besides the last `Osv__RetentionDays`, import older advisories for packages that projects use. The database holds the recent window plus that history, never the whole archive. Adding packages triggers another catch-up pass, at most every `Osv__HistoryRefreshHours` (default 6). Set `false` to keep only the recent window. |
+| `Osv__WorkDir` | api | Where OSV archives (several hundred MB each) are unpacked. The production compose file points it at a disk volume instead of RAM-backed `/tmp`; a download is skipped when less than twice its size is free. |
+| `GitHub__ClientId`, `GitHub__ClientSecret` | api | Optional. Enables "Continue with GitHub" (see [Accounts](#accounts)). |
 | `OSV_BACKFILL_DIR` | api | Optional. Directory of extracted OSV JSON files to import on startup. The worker already pulls advisories modified in the last 90 days from the public GCS bucket. |
 | `API_URL` | web | Optional server-side base URL of the API (default: `http://localhost:5080`). Not exposed to the browser. |
 | `API_KEY` | web | Required server-side copy of `Auth__ApiKey`, in `web/.env.local` (gitignored). The browser calls same-origin `/api/v1/*`, and Next.js attaches this key. |
 
 Accounts use ASP.NET Core Identity. Passwords are hashed with Identity's PBKDF2 hasher and are not stored. The browser keeps an HttpOnly `threatwatch.session` cookie (SameSite=Lax, 7-day sliding session). Five failed sign-ins lock the account for 15 minutes. Data-protection keys for the cookie are written to `api/src/Threatwatch.Api/data-protection-keys/` and are gitignored.
+
+### Accounts
+
+- **Password reset.** Needs SMTP. "Forgot your password?" appears on the sign-in page when email is configured. The emailed link is single-use and expires within 24 hours; using it also verifies the address and clears any lockout. Changing a password signs out other sessions within 30 minutes and sends a notice.
+- **Sign in with GitHub.** Create an OAuth app at <https://github.com/settings/developers> with the callback URL `https://<your domain>/api/v1/auth/github/callback`, then set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`. Only the profile and the verified primary email are requested; there is no repository access. The account is matched by GitHub id, then by verified email. If a password-only account already exists for that email but was never verified, GitHub sign-in verifies it and removes its password, so nobody can pre-register someone else's address. New accounts through GitHub follow the same rules as sign-up: they are refused while sign-up is closed or needs an invite code.
+- **Deleting an account.** **Account** has change-password and a delete button (password required). It removes the account, personal projects, follows, alert channels and memberships; see [Organisations](#organisations) for what happens to teams.
 
 ## Projects (dependency matching)
 
@@ -138,7 +149,50 @@ Supported files: `package.json`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lo
 
 - **Exact vs declared versions.** A lockfile (or a pinned version) gives an exact result. A manifest alone only gives a range such as `^4.17.0`; Threatwatch checks its lowest version and marks the result as approximate.
 - **How matching works.** Versions are compared with each ecosystem's ordering (semver, NuGet, simplified PEP 440, approximated Maven) against the OSV affected ranges stored for each advisory. Advisories whose ranges are only git commits, and dependencies without a version, cannot be checked and are counted as "version unknown".
-- **Privacy and safety.** Only the dependency names and versions are stored; the files themselves are discarded. Uploads are capped (10 files, 5 MB each, 20 projects per user), XML is parsed with DTDs disabled, and projects are only visible to their owner.
+- **Privacy and safety.** Only the dependency names and versions are stored; the files themselves are discarded. Uploads are capped (10 files, 5 MB each, 20 personal projects per user, 50 per organisation), XML is parsed with DTDs disabled, and projects are only visible to their creator and, for team projects, the members of the organisation.
+
+### Keeping projects up to date
+
+Most people will not give a third-party service read access to their repositories, and they should not have to. Peregrinet works the other way round: **your CI pushes the dependency file to a token that can do exactly one thing, replace one project's dependency list.**
+
+1. Create a project with **Connect CI** (or open an existing one) and create a token. It is shown once; only its SHA-256 hash is stored. Up to 10 active tokens per project, revocable at any time.
+2. Store the token as a CI secret named `PEREGRINET_TOKEN` and add the example from the project page:
+
+   ```sh
+   curl -fsS -X PUT "https://peregrinet.com/api/ingest?source=github-actions&fail_on=high" \
+     -H "Authorization: Bearer $PEREGRINET_TOKEN" \
+     -F files=@package-lock.json -F files=@backend/requirements.txt
+   ```
+
+3. Run it when a lockfile changes (the examples use a `paths:` filter). New advisories are matched against the stored list automatically, so there is no need to push on a schedule.
+
+Details:
+
+| | |
+|---|---|
+| Endpoint | `PUT /api/ingest` on the web origin. `POST` works too. No cookie or API key: the project token is the credential. |
+| Body | Multipart form with one or more `files` (shown above), **or** JSON `{"files":[{"name","content"}],"replace":true,"source":"ci"}`, **or** one raw file with `?name=package-lock.json`. |
+| `replace` | Default `true`: the pushed files become the whole project, so a lockfile deleted from the repository also disappears here. Pass `replace=false` to merge by file name instead. |
+| `source` | Free-text label (branch, CI system) shown on the project as "synced from …". |
+| `fail_on` | `critical`, `high` or `exploited`. The data is stored either way, but the response is **422** when the project has such an open finding, so `curl -f` fails the build. |
+| Response | `{ id, name, dependencyCount, findingCount, criticalCount, highCount, knownExploitedCount, warnings }` |
+| Limits | 12 MB per request, 5 MB per file, 30 requests per minute per client. |
+| SBOMs | For languages without a parser here, generate a CycloneDX or SPDX SBOM (for example with `syft`) and push that. |
+
+What the server learns: package names, versions and whether each is direct or dev. What it discards: the file itself, including any registry URLs or integrity hashes inside it.
+
+### Organisations
+
+Under **Organisations**, create a team and share projects with it from the project page (or when creating one). Roles:
+
+| | Member | Admin | Owner |
+|---|---|---|---|
+| See, update and triage shared projects | yes | yes | yes |
+| Delete or move a project, manage its tokens | creator only | yes | yes |
+| Invite members, revoke invitations, rename | | yes | yes |
+| Make admins, change roles, delete the organisation | | | yes |
+
+Invitations are emailed (and shown as a copyable link if SMTP is not configured). The link carries a random secret, works for 7 days, and can only be accepted by an account with the invited address. An organisation holds up to 25 members. Everyone in an organisation gets alerts and notifications for its projects according to their own channels and rules. If an owner deletes their account, ownership passes to the longest-standing admin or member; if they were alone, the organisation is deleted. A member who leaves keeps nothing: projects they created for the team stay with it.
 
 ## Alerts
 
@@ -166,7 +220,19 @@ New users land on **Preferences** after registering, where a three-step setup as
 
 **Trying email locally.** `docker compose up -d` also starts Mailpit. Add `"Smtp": { "Host": "localhost", "Port": 1025, "Security": "None", "From": "alerts@threatwatch.local" }` to `appsettings.Development.local.json`, restart the API, and read every message at http://localhost:8025.
 
-**Real email.** Point `Smtp__*` at any SMTP server, for example Gmail (`smtp.gmail.com`, port 587, `StartTls`, your address and a Google app password) or a self-hosted server.
+**Real email.** Point `Smtp__*` at any SMTP server. For a real product use a transactional provider (Resend, Postmark, Amazon SES, Brevo and similar all offer SMTP and a free tier), not a personal mailbox. Gmail with an app password works for trying things out but is rate limited and may be flagged.
+
+**Deliverability for your own domain.** Mail from `peregrinet.com` only reaches inboxes if the domain proves it is allowed to send. Add the records your provider shows you:
+
+| Record | Purpose |
+|---|---|
+| SPF (`TXT` on the domain) | Lists the servers allowed to send, usually `v=spf1 include:<provider> ~all`. |
+| DKIM (`TXT` or `CNAME`, provider-specific) | A signature the provider adds to each message. |
+| DMARC (`TXT` on `_dmarc`) | Start with `v=DMARC1; p=none; rua=mailto:<you>` to collect reports, then tighten to `quarantine`. |
+
+Set `SMTP_FROM` to an address on that domain, for example `alerts@peregrinet.com`, and `SMTP_FROM_NAME`. Then check the setup from **Preferences**: verify your own address, add the email channel and press the test button.
+
+**What is emailed.** Address verification, password reset and a notice when a password changes, organisation invitations, and alerts (instant or a daily digest, per your rules). Every message is a multipart HTML and plain-text email; HTML is generated from encoded values only and links are limited to http(s).
 
 Apply pending migrations with `dotnet ef database update` before starting the API.
 
@@ -179,8 +245,10 @@ Apply pending migrations with `dotnet ef database update` before starting the AP
 | Vulnerabilities | Searchable, filterable explorer (including "High and above") plus a detail page per advisory |
 | Incidents | Vendor outages and security incidents for the technologies you follow (last 30 days; unresolved ones always shown) |
 | Technologies / Following | The catalog, and what you follow |
-| Projects | Your dependency files and the advisories that hit your exact versions |
+| Projects | Your dependency files and the advisories that hit your exact versions; project tokens and CI examples for keeping them current |
+| Organisations | Teams, members, invitations and roles |
 | Preferences | Alert rules and channels, email verification |
+| Account | Change password, delete account |
 
 ## Notifications
 
@@ -213,7 +281,7 @@ Ingestion only limits what each sync reads, so a `RetentionService` prunes store
 
 | Rule | Default | Notes |
 |---|---|---|
-| Stale advisories | 180 days since last modification | Known-exploited advisories and advisories affecting a package in any user's project are kept. Keep this above `Osv__RetentionDays` so pruned items are not re-imported. |
+| Stale advisories | 180 days since last modification | Applies to malicious-package reports and to reviewed advisories alike, unless `Retention__PruneReviewedAdvisories=false`. Known-exploited advisories and advisories affecting a package in any project are always kept; a project that starts using a package gets its old advisories back from the OSV history pass. Keep this above `Osv__RetentionDays` so pruned items are not re-imported. |
 | Withdrawn advisories | 30 days since last modification | Removed even if otherwise protected. |
 | Events | 90 days | Update, fix-available and severity-change events. First-seen and known-exploited events are kept. |
 | Resolved incidents | 180 days after resolution | Open incidents are never removed. |
@@ -226,6 +294,7 @@ Deleting an advisory also removes its packages, aliases, references and events.
 | `Retention__Enabled` | `true` | Turn the worker off entirely. |
 | `Retention__DryRun` | `true` | Log only; set `false` to actually delete. |
 | `Retention__AdvisoryDays` | `180` | Stale advisory limit. |
+| `Retention__PruneReviewedAdvisories` | `true` | Also prune stale reviewed advisories that affect no project package. Set `false` to prune malicious-package reports only. |
 | `Retention__WithdrawnDays` | `30` | Withdrawn advisory limit. |
 | `Retention__EventDays` | `90` | Event limit. |
 | `Retention__ResolvedIncidentDays` | `180` | Resolved incident limit. |
@@ -238,16 +307,18 @@ In the Development environment the OpenAPI document is at http://localhost:5080/
 
 | Area | Routes under `/api/v1` |
 |---|---|
-| Auth | `auth/register`, `auth/login`, `auth/logout`, `auth/me`, `auth/verify-email/send`, `auth/verify-email/confirm` |
+| Auth | `auth/register`, `auth/login`, `auth/logout`, `auth/me`, `auth/registration`, `auth/verify-email/send`, `auth/verify-email/confirm`, `auth/forgot-password`, `auth/reset-password`, `auth/change-password`, `auth/account` (DELETE), `auth/github/start`, `auth/github/callback` |
 | Vulnerabilities | `vulnerabilities`, `vulnerabilities/{id}` |
 | Dashboard | `dashboard/summary`, `dashboard/daily`, `dashboard/act-now` |
 | Incidents | `incidents` |
 | Technologies and follows | `technologies`, `technologies/{slug}`, `follows` (GET, POST, `POST/DELETE follows/{slug}`) |
-| Projects | `projects`, `projects/overview`, `projects/supported-files`, `projects/{id}` (GET, DELETE), `projects/{id}/files` (PUT), `projects/{id}/findings/{vulnerabilityId}/triage` (PUT, DELETE) |
+| Projects | `projects`, `projects/overview`, `projects/supported-files`, `projects/{id}` (GET, DELETE), `projects/{id}/files` (PUT), `projects/{id}/organization` (PUT), `projects/{id}/tokens` (GET, POST), `projects/{id}/tokens/{tokenId}` (DELETE), `projects/{id}/findings/{vulnerabilityId}/triage` (PUT, DELETE) |
+| Organisations | `organizations` (GET, POST), `organizations/{id}` (GET, PUT, DELETE), `organizations/{id}/invites` (POST), `organizations/{id}/invites/{inviteId}` (DELETE), `organizations/{id}/members/{userId}` (PUT, DELETE), `organizations/invites/{token}` (GET), `organizations/invites/accept` (POST) |
+| CI push | `ingest` (PUT or POST; project token in `X-Project-Token`, no session). Reached publicly as `/api/ingest` with `Authorization: Bearer pgn_…`. |
 | Alerts | `alerts`, `alerts/preferences`, `alerts/channels` (+ `push`, `{id}`, `{id}/setup`, `{id}/test`) |
 | Notifications | `notifications`, `notifications/read` |
 | Ingestion and health | `ingestion/sync` (GET, POST), `health/providers` |
-| Stats | `stats/public` (landing-page counter; API key only, no session) |
+| Stats | `stats/public` (landing-page lifetime counter and recent incident titles; API key only, no session) |
 
 ## Deploying (free, self-hosted)
 
@@ -303,7 +374,8 @@ Known limitations:
 
 - The Content-Security-Policy allows inline scripts (`'unsafe-inline'`) because Next.js emits inline bootstrap scripts; replacing it with nonces is a future change.
 - Sign-up says when an email is already registered, which lets someone check whether an address has an account. That only works while sign-up is open; keep it closed or invite-only if that matters to you.
-- There is no password reset yet. A user who forgets their password needs the operator to reset it.
+- Password reset needs SMTP. Without it a user who forgets their password needs the operator to reset it.
+- A project token is a bearer secret: anyone holding it can replace that project's dependency list (and so hide a vulnerable package). It cannot read anything. Keep it in CI secrets, revoke on suspicion.
 - Rate limits are held in memory, so they reset when the API restarts and apply per API instance.
 
 To report a vulnerability, contact the address in `CONTACT_EMAIL`.
@@ -312,7 +384,6 @@ To report a vulnerability, contact the address in `CONTACT_EMAIL`.
 |---|---|
 | `Auth__RegistrationOpen` | Allow new accounts (default `true`; the production compose file defaults to `false`). |
 | `Auth__InviteCode` | If set, sign-up requires this code. |
-| `Stats__CountSince` | Optional start date (`yyyy-MM-dd`) for the landing page's "vulnerabilities picked up so far" counter. Optional: leave unset to count everything. |
 | `Database__MigrateOnStartup` | Apply EF migrations when the API starts (default `false`). |
 | `Cors__Origin` | Public web origin (default `http://localhost:3000`). |
 
@@ -336,8 +407,11 @@ Add a migration with `dotnet ef migrations add <Name> --project src/Threatwatch.
 
 ## Roadmap
 
-Implemented: ingestion (KEV, OSV, EPSS, NVD enrichment, status pages), CVSS v3 and v4 scoring, scoring and prioritisation, accounts, follows, project dependency matching, outbound alerts, notifications, retention.
+Implemented: ingestion (KEV, OSV with history for tracked packages, EPSS, NVD enrichment, status pages), CVSS v3 and v4 scoring, scoring and prioritisation, accounts with password reset and GitHub sign-in, follows, project dependency matching, CI push with project tokens, organisations, outbound alerts, notifications, retention.
 
 Not implemented yet:
 
+- Billing, plans and usage limits per organisation
+- VEX export, PDF reports and EU Cyber Resilience Act reporting aids
+- A "no push for N days" warning for CI-synced projects
 - GitHub Advisory enrichment

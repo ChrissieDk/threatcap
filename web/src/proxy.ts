@@ -1,11 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server"
 import { hasSessionCookie } from "@/lib/auth"
 
-const PUBLIC_PATHS = new Set(["/login", "/register"])
+const PUBLIC_PATHS = new Set(["/login", "/register", "/forgot-password"])
 // The landing page: signed out it is public, signed in it renders the dashboard.
 const LANDING_PATH = "/"
-// Reachable signed in or out: the link in a verification email can be opened from any session.
-const ALWAYS_OPEN_PATHS = new Set(["/verify-email"])
+// Reachable signed in or out: the link in a verification or reset email can be opened from any session.
+const ALWAYS_OPEN_PATHS = new Set(["/verify-email", "/reset-password"])
 
 export function proxy(request: NextRequest) {
   const signedIn = hasSessionCookie(request.cookies.getAll())

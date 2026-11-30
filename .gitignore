@@ -20,3 +20,6 @@ api/src/Threatwatch.Api/data-protection-keys/
 
 # Keep project docs tracked
 !web/AGENTS.md
+
+# Internal strategy notes, kept out of the repository
+docs/go-to-market.md

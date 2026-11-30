@@ -6,6 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Threatwatch.Core.Data;
+using Threatwatch.Core.Entities;
 using Threatwatch.Core.Enums;
 using Threatwatch.Ingestion.Abstractions;
 using Threatwatch.Ingestion.Providers;
@@ -47,7 +48,7 @@ public class OsvDataSourceTests : IDisposable
         var httpClient = new HttpClient(_handler) { BaseAddress = new Uri("https://storage.googleapis.com/") };
         _source = new OsvDataSource(
             httpClient,
-            Options.Create(new OsvOptions { Ecosystems = ["npm"] }),
+            Options.Create(new OsvOptions { Ecosystems = ["npm"], FullHistory = false }),
             _services.GetRequiredService<IServiceScopeFactory>(),
             NullLogger<OsvDataSource>.Instance);
     }
@@ -72,6 +73,76 @@ public class OsvDataSourceTests : IDisposable
         Assert.Equal(NewerModified.ToDateTimeOffset().ToString("O"), result.NewWatermark);
         var vuln = Assert.Single(_db.Vulnerabilities);
         Assert.Equal("GHSA-new-xxxx-yyyy", vuln.CanonicalId);
+    }
+
+    private OsvDataSource FullHistorySource() => new(
+        new HttpClient(_handler) { BaseAddress = new Uri("https://storage.googleapis.com/") },
+        Options.Create(new OsvOptions { Ecosystems = ["npm"], FullHistory = true }),
+        _services.GetRequiredService<IServiceScopeFactory>(),
+        NullLogger<OsvDataSource>.Instance);
+
+    [Fact]
+    public async Task FullHistoryImportsOldAdvisories_OnlyForPackagesAProjectUses()
+    {
+        var project = new Project { Id = Guid.NewGuid(), UserId = Guid.NewGuid(), Name = "app", CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow };
+        _db.Projects.Add(project);
+        _db.ProjectDependencies.Add(new ProjectDependency
+        {
+            Id = Guid.NewGuid(), ProjectId = project.Id, SourceFile = "package.json",
+            Ecosystem = Ecosystem.Npm, Name = "lodash", DisplayName = "lodash",
+        });
+        await _db.SaveChangesAsync();
+
+        var zip = BuildZip(
+            ("GHSA-tracked.json", RecordJson("GHSA-trkd-xxxx-yyyy", "2021-03-01T00:00:00Z", "lodash")),
+            ("GHSA-other.json", RecordJson("GHSA-othr-xxxx-yyyy", "2021-03-01T00:00:00Z", "left-pad")),
+            ("MAL-old.json", RecordJson("MAL-2021-1", "2021-03-01T00:00:00Z", "evil-pkg")),
+            ("GHSA-recent.json", RecordJson("GHSA-rcnt-xxxx-yyyy", NewerModified, "anything")));
+        _handler.RespondWithBytes("/osv-vulnerabilities/npm/all.zip", zip);
+
+        using var scope = _services.CreateScope();
+        var result = await FullHistorySource().SyncAsync(scope, CancellationToken.None);
+
+        Assert.Equal(2, result.RecordsProcessed);
+        Assert.Equal(
+            ["GHSA-rcnt-xxxx-yyyy", "GHSA-trkd-xxxx-yyyy"],
+            _db.Vulnerabilities.Select(v => v.CanonicalId).OrderBy(i => i).ToList());
+        Assert.True(await _db.AppSettings.AnyAsync(s => s.Key == OsvDataSource.HistorySettingKey));
+    }
+
+    [Fact]
+    public void HistoryPassRunsAgainOnlyWhenTrackedPackagesChangeAndTheRefreshIntervalPassed()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var done = $"abc|{now.AddHours(-1):O}";
+
+        Assert.True(OsvDataSource.HistoryDue(null, "abc", now, 6));
+        Assert.False(OsvDataSource.HistoryDue(done, "abc", now, 6));        // nothing new
+        Assert.False(OsvDataSource.HistoryDue(done, "def", now, 6));        // changed, but ran an hour ago
+        Assert.True(OsvDataSource.HistoryDue($"abc|{now.AddHours(-7):O}", "def", now, 6));
+    }
+
+    [Fact]
+    public void TrackedPackagesFingerprintIgnoresOrderAndDetectsChanges()
+    {
+        var a = TrackedPackages.From([(Ecosystem.Npm, "lodash"), (Ecosystem.PyPI, "django")]);
+        var b = TrackedPackages.From([(Ecosystem.PyPI, "django"), (Ecosystem.Npm, "lodash")]);
+        var c = TrackedPackages.From([(Ecosystem.Npm, "lodash")]);
+
+        Assert.Equal(a.Hash, b.Hash);
+        Assert.NotEqual(a.Hash, c.Hash);
+    }
+
+    [Fact]
+    public async Task FullHistoryBackfillIsRepeatedUntilEveryEcosystemSucceeds()
+    {
+        _handler.RespondWithStatus("/osv-vulnerabilities/npm/all.zip", HttpStatusCode.NotFound);
+        _handler.RespondWithStatus("/storage/v1/b/osv-vulnerabilities/o", HttpStatusCode.InternalServerError);
+
+        using var scope = _services.CreateScope();
+        var result = await FullHistorySource().SyncAsync(scope, CancellationToken.None);
+
+        Assert.Equal(Watermark, result.NewWatermark);
     }
 
     [Fact]
@@ -111,8 +182,8 @@ public class OsvDataSourceTests : IDisposable
         return await _source.SyncAsync(scope, CancellationToken.None);
     }
 
-    private static string RecordJson(string id, string modified) =>
-        $$"""{"id":"{{id}}","summary":"Test advisory","modified":"{{modified}}","published":"2026-09-01T00:00:00Z"}""";
+    private static string RecordJson(string id, string modified, string package = "somepkg") =>
+        $$$"""{"id":"{{{id}}}","summary":"Test advisory","modified":"{{{modified}}}","published":"2026-09-01T00:00:00Z","affected":[{"package":{"ecosystem":"npm","name":"{{{package}}}"}}]}""";
 
     private static byte[] BuildZip(params (string Name, string Json)[] entries)
     {

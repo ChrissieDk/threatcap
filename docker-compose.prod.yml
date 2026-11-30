@@ -43,6 +43,10 @@ services:
       Alerts__PushSubject: mailto:${CONTACT_EMAIL:?set CONTACT_EMAIL}
       # Retention starts in dry-run mode (logs what it would delete). Set RETENTION_DRY_RUN=false once the log looks right.
       Retention__DryRun: ${RETENTION_DRY_RUN:-true}
+      # OSV archives are unpacked on disk (not RAM). History for packages your projects use is imported on top of the
+      # last 90 days; set OSV_FULL_HISTORY=false to import only the recent window.
+      Osv__WorkDir: /app/osv-work
+      Osv__FullHistory: ${OSV_FULL_HISTORY:-true}
       # Optional, free: raises the NVD rate limit. https://nvd.nist.gov/developers/request-an-api-key
       Nvd__ApiKey: ${NVD_API_KEY:-}
       Smtp__Host: ${SMTP_HOST:-}
@@ -51,8 +55,14 @@ services:
       Smtp__Username: ${SMTP_USERNAME:-}
       Smtp__Password: ${SMTP_PASSWORD:-}
       Smtp__From: ${SMTP_FROM:-}
+      Smtp__FromName: ${SMTP_FROM_NAME:-Peregrinet}
+      # Optional "Continue with GitHub" sign-in. Create an OAuth app at https://github.com/settings/developers with the
+      # callback URL https://<DOMAIN>/api/v1/auth/github/callback. Only the profile and verified email are requested.
+      GitHub__ClientId: ${GITHUB_CLIENT_ID:-}
+      GitHub__ClientSecret: ${GITHUB_CLIENT_SECRET:-}
     volumes:
       - dpkeys:/app/data-protection-keys
+      - osvwork:/app/osv-work
     networks: [internal]
     read_only: true
     tmpfs: [/tmp]
@@ -101,5 +111,6 @@ networks:
 volumes:
   pgdata:
   dpkeys:
+  osvwork:
   caddy_data:
   caddy_config:

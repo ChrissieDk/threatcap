@@ -229,6 +229,11 @@ export type ProjectSummary = {
   knownExploitedCount: number
   sourceFiles: string[]
   updatedAt: string
+  organizationId: string | null
+  organizationName: string | null
+  lastPushedAt: string | null
+  lastPushSource: string | null
+  canManage: boolean
 }
 
 export type TriageStatus = "Acknowledged" | "Snoozed" | "Ignored"
@@ -251,6 +256,9 @@ export type ProjectFinding = {
   fixedIn: string | null
   triage: TriageStatus | null
   snoozedUntil: string | null
+  triageNote: string | null
+  triageBy: string | null
+  triageAt: string | null
 }
 
 export type ProjectDependency = {
@@ -287,4 +295,65 @@ export type ProjectOverview = {
   criticalHighCount: number
   knownExploitedCount: number
   top: ProjectFindingWithProject[]
+}
+
+export type ProjectToken = {
+  id: string
+  name: string
+  prefix: string
+  createdAt: string
+  lastUsedAt: string | null
+  revokedAt: string | null
+}
+
+export type CreatedProjectToken = { token: ProjectToken; secret: string }
+
+export type OrganizationRole = "Member" | "Admin" | "Owner"
+
+export type OrganizationSummary = {
+  id: string
+  name: string
+  role: OrganizationRole
+  memberCount: number
+  projectCount: number
+}
+
+export type OrganizationMember = {
+  userId: string
+  displayName: string
+  email: string
+  role: OrganizationRole
+  joinedAt: string
+}
+
+export type OrganizationInvite = {
+  id: string
+  email: string
+  role: OrganizationRole
+  createdAt: string
+  expiresAt: string
+}
+
+export type OrganizationDetail = {
+  id: string
+  name: string
+  role: OrganizationRole
+  members: OrganizationMember[]
+  invites: OrganizationInvite[]
+  projectCount: number
+}
+
+export type InvitePreview = {
+  organizationName: string
+  email: string
+  role: OrganizationRole
+  invitedBy: string
+  emailMatches: boolean
+}
+
+export type RegistrationStatus = {
+  open: boolean
+  inviteRequired: boolean
+  passwordResetAvailable: boolean
+  githubEnabled: boolean
 }
